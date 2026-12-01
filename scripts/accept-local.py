@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import base64
 import json
+import math
 from pathlib import Path
 import statistics
 import time
@@ -12,12 +13,18 @@ import httpx
 import websockets
 
 
+NON_SILENT_PEAK = 0.001
+PCM_PACKETS_PER_SECOND = 10
+
+
 async def run(args):
     base = f'http://127.0.0.1:{args.port}'
     origin = base
     if args.organizer_phase:
         await organizer(args, base)
         return
+    import numpy as np
+
     result = {'started_at': time.time(), 'checks': {}, 'timings': [], 'text': ''}
     pcm = bytearray()
     async with httpx.AsyncClient(base_url=base, timeout=30) as client:
@@ -52,12 +59,23 @@ async def run(args):
                 response.raise_for_status()
                 result['upload'] = response.json()
             else:
-                sender = asyncio.create_task(stream_audio(ws, args.audio))
+                latency_packets = {'first_non_silent_from_first_pcm_send_ms': 0}
+                latency = {'non_silent_peak_threshold': NON_SILENT_PEAK}
+                if args.speech_end_offset_seconds is not None:
+                    latency['speech_end_offset_seconds'] = args.speech_end_offset_seconds
+                    latency_packets['first_non_silent_from_speech_end_pcm_send_ms'] = int(
+                        args.speech_end_offset_seconds * PCM_PACKETS_PER_SECOND)
+                latency.update(dict.fromkeys(latency_packets))
+                result['stream_playback_latency'] = latency
+                pcm_send_times = dict.fromkeys(latency_packets.values())
+                sender = asyncio.create_task(stream_audio(ws, args.audio, pcm_send_times))
             result['transport'] = args.transport
             end_tick = None
             playback_ticks = set()
             while True:
-                message = json.loads(await ws.recv())
+                raw_message = await ws.recv()
+                received_at = time.perf_counter()
+                message = json.loads(raw_message)
                 kind = message['type']
                 if kind in ('fatal_error', 'command_error'):
                     raise RuntimeError(message)
@@ -68,8 +86,15 @@ async def run(args):
                     result['text'] += message.get('text', '')
                 if kind == 'playback':
                     assert message['sample_rate'] == 24000 and message['channels'] == 1
-                    pcm.extend(base64.b64decode(message['data'], validate=True))
+                    chunk = base64.b64decode(message['data'], validate=True)
+                    pcm.extend(chunk)
                     playback_ticks.add(message['tick'])
+                    if sender and np.any(np.abs(np.frombuffer(chunk, dtype='<i2').astype('float32'))
+                                         > NON_SILENT_PEAK * 32768):
+                        for field, sequence in latency_packets.items():
+                            sent_at = pcm_send_times[sequence]
+                            if latency[field] is None and sent_at is not None and sent_at <= received_at:
+                                latency[field] = (received_at - sent_at) * 1000
                 if kind == 'timing':
                     assert message['private_conditioning_violations'] == 0
                     expected = 1.035 if not result['timings'] else 1.0
@@ -110,11 +135,10 @@ async def run(args):
         stream.setsampwidth(2)
         stream.setframerate(24000)
         stream.writeframes(pcm)
-    import numpy as np
     samples = np.frombuffer(pcm, dtype='<i2').astype('float32') / 32768
     result['output_peak'] = float(np.max(np.abs(samples)))
     result['output_rms'] = float(np.sqrt(np.mean(samples ** 2)))
-    assert result['output_peak'] > 0.001, 'Generated output is silent'
+    assert result['output_peak'] > NON_SILENT_PEAK, 'Generated output is silent'
     result['output_seconds'] = len(pcm) / 48000
     if result['timings']:
         result['median_unit_compute_ms'] = statistics.median(x['compute_ms'] for x in result['timings'])
@@ -128,24 +152,28 @@ async def run(args):
     print(json.dumps({k: v for k, v in result.items() if k != 'timings'}, ensure_ascii=False, indent=2))
 
 
-async def stream_audio(ws, filename):
+async def stream_audio(ws, filename, pcm_send_times):
     """Send real WAV speech through the browser's PCM16 WebSocket protocol."""
     import numpy as np
     import soundfile as sf
     from scipy.signal import resample_poly
-    from math import gcd
     samples, rate = sf.read(filename, dtype='float32', always_2d=True)
     samples = samples.mean(axis=1)
-    divisor = gcd(rate, 16000)
+    divisor = math.gcd(rate, 16000)
     samples = resample_poly(samples, 16000 // divisor, rate // divisor)
     samples = np.concatenate((samples, np.zeros(16000 * 20, dtype='float32')))
     pcm = (np.clip(samples, -1, 1) * 32767).astype('<i2').tobytes()
     # 100 ms packets, paced like AudioWorklet capture.
-    for sequence, start in enumerate(range(0, len(pcm), 3200)):
-        await ws.send(json.dumps({'type': 'audio', 'format': 'pcm16', 'sample_rate': 16000,
-                                 'sequence': sequence,
-                                 'data': base64.b64encode(pcm[start:start + 3200]).decode()}))
-        await asyncio.sleep(0.1)
+    packet_bytes = 16000 * 2 // PCM_PACKETS_PER_SECOND
+    for sequence, start in enumerate(range(0, len(pcm), packet_bytes)):
+        message = json.dumps({
+            'type': 'audio', 'format': 'pcm16', 'sample_rate': 16000, 'sequence': sequence,
+            'data': base64.b64encode(pcm[start:start + packet_bytes]).decode(),
+        })
+        if sequence in pcm_send_times:
+            pcm_send_times[sequence] = time.perf_counter()
+        await ws.send(message)
+        await asyncio.sleep(1 / PCM_PACKETS_PER_SECOND)
 
 
 async def organizer(args, base):
@@ -190,12 +218,20 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, default=23479)
     parser.add_argument('--audio', help='WAV containing real speech')
     parser.add_argument('--transport', choices=('upload', 'stream'), default='upload')
+    parser.add_argument('--speech-end-offset-seconds', type=float,
+                        help='Stream only. Measure first non-silent playback receipt after sending '
+                             'the 100 ms PCM packet containing this final speech offset in the WAV.')
     parser.add_argument('--organizer-phase', choices=('seed', 'verify'))
     parser.add_argument('--output', default='state/acceptance')
     parser.add_argument('--timeout', type=int, default=300)
     args = parser.parse_args()
     if not args.audio and not args.organizer_phase:
         parser.error('--audio or --organizer-phase is required')
+    if args.speech_end_offset_seconds is not None and (
+            args.transport != 'stream' or args.organizer_phase
+            or not math.isfinite(args.speech_end_offset_seconds * PCM_PACKETS_PER_SECOND)
+            or args.speech_end_offset_seconds < 0):
+        parser.error('--speech-end-offset-seconds requires stream mode and a finite nonnegative offset')
     async def bounded_run():
         await asyncio.wait_for(run(args), timeout=args.timeout)
     asyncio.run(bounded_run())
