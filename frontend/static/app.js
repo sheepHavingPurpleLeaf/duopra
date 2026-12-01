@@ -1,6 +1,6 @@
 import { t, getLanguage, setLanguage } from "./i18n.js?v=20261027-duopra-r9-personal";
 import { Presence } from "./presence.js?v=20261027-duopra-r9-personal";
-import { AudioPlayer, encode } from "./audio.js?v=20261027-duopra-r9-personal";
+import { AudioPlayer, encode, ORIGINAL_PLAYBACK_BUFFER, SGLANG_PLAYBACK_BUFFER } from "./audio.js?v=20261201-sglang-playback-buffer";
 import { MicrophoneCapture } from "./capture.js?v=20261027-duopra-r9-personal";
 import { MicrophoneWaveform } from "./waveform.js?v=20261027-duopra-r9-personal";
 import { AgencyPanel } from "./agency.js?v=20261027-duopra-r9-personal";
@@ -89,10 +89,7 @@ window.addEventListener("duplex-capabilities", () => {
 });
 const player = new AudioPlayer({
   ack: (message) => send(agency.playbackAck(message)),
-  // A short first buffer: here latency is dominated by the model, so waiting
-  // to smooth network jitter would only delay the first audible word.
-  bufferSeconds: 0.12,
-  maxWaitMs: 120,
+  ...ORIGINAL_PLAYBACK_BUFFER,
   onText: appendText,
   onActivity: (active) => {
     if (state.connected) setPhase(active ? "speaking" : "listening");
@@ -363,6 +360,8 @@ async function startSession() {
     if (status.busy) throw Error(t("busy"));
     await capabilities.refresh();
     if (epoch !== state.epoch) return;
+    // The preview can deliver a short first chunk a full unit before the next one.
+    Object.assign(player, capabilities.voiceOnly ? SGLANG_PLAYBACK_BUFFER : ORIGINAL_PLAYBACK_BUFFER);
     state.checkingSettings = false;
     state.connecting = true;
     setPhase("connecting");

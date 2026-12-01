@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AudioPlayer } from '../frontend/static/audio.js';
+import { AudioPlayer, ORIGINAL_PLAYBACK_BUFFER, SGLANG_PLAYBACK_BUFFER } from '../frontend/static/audio.js';
 
-function fixture(bufferSeconds = 0) {
+function fixture(bufferSettings = {}) {
   const nodes = [], receipts = [], text = [];
   const context = {
     currentTime: 1,
@@ -17,7 +17,7 @@ function fixture(bufferSeconds = 0) {
       return node;
     },
   };
-  const player = new AudioPlayer({ bufferSeconds, maxWaitMs: 60000,
+  const player = new AudioPlayer({ bufferSeconds: 0, maxWaitMs: 60000, ...bufferSettings,
     ack: value => receipts.push(value), onText: value => text.push(value),
     onActivity() {}, onError(error) { throw error; } });
   player.context = context;
@@ -28,8 +28,35 @@ function fixture(bufferSeconds = 0) {
   return { player, context, nodes, receipts, text, chunk };
 }
 
+test('SGLang waits for the next unit and plays a short first chunk without a gap', async () => {
+  const { player, context, nodes, chunk } = fixture(SGLANG_PLAYBACK_BUFFER);
+  player.enqueue(chunk('reply', 0.4));
+  await player.chain;
+  assert.equal(nodes.length, 0);
+  assert.notEqual(player.bufferTimer, null);
+  context.currentTime += 1.01;
+  player.enqueue({ ...chunk('reply', 1), chunk_seq: 2 });
+  await player.chain;
+  assert.equal(nodes.length, 2);
+  assert.equal(nodes[0].time, context.currentTime + 0.02);
+  assert.equal(nodes[1].time, nodes[0].time + 0.4);
+  assert.equal(player.bufferTimer, null);
+  player.clear();
+});
+
+test('original playback keeps its short buffer and starts a 400 ms chunk immediately', async () => {
+  const { player, context, nodes, chunk } = fixture(ORIGINAL_PLAYBACK_BUFFER);
+  assert.equal(player.bufferSeconds, 0.12);
+  assert.equal(player.maxWaitMs, 120);
+  player.enqueue(chunk('reply', 0.4));
+  await player.chain;
+  assert.equal(nodes.length, 1);
+  assert.equal(nodes[0].time, context.currentTime + 0.02);
+  player.clear();
+});
+
 test('cancel removes queued audio and its timer', async () => {
-  const { player, chunk } = fixture(2);
+  const { player, chunk } = fixture(SGLANG_PLAYBACK_BUFFER);
   player.enqueue(chunk('old'));
   await player.chain;
   assert.equal(player.pending.length, 1);
@@ -114,7 +141,7 @@ test('completed newer audio is acknowledged when cancellation wins the ended-eve
 });
 
 test('normal end drains a short tail; session clear invalidates all scheduled audio', async () => {
-  const { player, nodes, chunk } = fixture(2);
+  const { player, nodes, chunk } = fixture(SGLANG_PLAYBACK_BUFFER);
   player.enqueue(chunk('normal', .1));
   player.finish('normal');
   await player.chain;

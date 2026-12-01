@@ -1,4 +1,7 @@
 /** PCM conversion and playback receipts tied to the current conversation. */
+export const ORIGINAL_PLAYBACK_BUFFER = { bufferSeconds: 0.12, maxWaitMs: 120 };
+export const SGLANG_PLAYBACK_BUFFER = { bufferSeconds: 1.05, maxWaitMs: 1200 };
+
 export function resample(input, sourceRate, targetRate = 16000) {
   if (sourceRate === targetRate) return input;
   const ratio = sourceRate / targetRate,
