@@ -73,8 +73,16 @@ export class Capabilities {
     $("agency-toggle").addEventListener("click", () => void this.refresh());
     this.render();
   }
+  get voiceOnly() {
+    const runtime = this.config || this.status;
+    return runtime?.backend === "sglang" && runtime.voice_only === true;
+  }
+  get supportsAudioFile() {
+    const modes = this.config?.input_modes ?? this.status?.input_modes;
+    return !this.voiceOnly || !Array.isArray(modes) || modes.includes("audio_file");
+  }
   get toolsConnected() {
-    return this.toolSource === "runtime" && !this.config?.preview_only;
+    return !this.voiceOnly && this.toolSource === "runtime" && !this.config?.preview_only;
   }
   /** One tool as the board knows it, for the tool-call cards. */
   info(name) {
@@ -107,9 +115,9 @@ export class Capabilities {
     this.pending = (async () => {
       $("cap-refresh").classList.add("spinning");
       const [status, config] = await Promise.all([get("/api/status"), get("/api/config")]);
-      const tools = await get("/api/tools");
       this.status = status;
       this.config = config;
+      const tools = this.voiceOnly ? null : await get("/api/tools");
       this.tools = tools?.tools || [];
       this.toolSource = tools ? "runtime" : "none";
       this.metaTools = tools?.meta_tools || [];
@@ -156,7 +164,7 @@ export class Capabilities {
     try { localStorage.setItem("duplex-native-hot-tools-v1", JSON.stringify(this.savedHot)); } catch {}
   }
   sessionTools() {
-    if (!this.config?.local_tools) return null;
+    if (this.voiceOnly || !this.config?.local_tools) return null;
     if (!this.toolsConnected || !this.hotInitialized) throw Error(t("nativeHotNotLoaded"));
     this.rememberHotTools();
     return [...this.editHot]; // An explicit [] must survive the handshake.

@@ -206,7 +206,7 @@
         <p class="eyebrow"><b id="frontend-model-name">DUOPRA · AUDIO · FULL-DUPLEX AGENCY</b></p>
         <h1>
           <span class="dim" data-i18n="headline">A spoken agent that</span>
-          <strong data-i18n="headlineAccent">listens while it speaks, and acts while it listens.</strong>
+          <strong id="frontend-headline-accent" data-i18n="headlineAccent">listens while it speaks, and acts while it listens.</strong>
         </h1>
         <nav id="cap-strip" class="cap-strip" aria-label="Capabilities"></nav>
       </div>
@@ -388,7 +388,7 @@
               ><span data-i18n="tabCapabilities">Capabilities</span></button
             ><button type="button" class="sheet-tab" role="tab" aria-selected="false" data-tab="runtime"
               ><span data-i18n="tabRuntime">Runtime</span><b id="tab-runtime-count" class="count" hidden>0</b></button
-            ><button type="button" class="sheet-tab" role="tab" aria-selected="false" data-tab="personal"><span data-i18n="tabPersonal">日程</span></button
+            ><button type="button" id="personal-tab" class="sheet-tab" role="tab" aria-selected="false" data-tab="personal"><span data-i18n="tabPersonal">日程</span></button
             ><span class="tab-indicator" aria-hidden="true"></span>
           </div>
           <button
@@ -428,7 +428,7 @@
           </section>
         </section>
         <section class="sheet-pane" data-pane="runtime" role="tabpanel" hidden>
-          <p class="tray-description" data-i18n="agencyHint">
+          <p id="agency-tool-hint" class="tray-description" data-i18n="agencyHint">
             Tool events and playback measurements appear here. Each result labels its real, local or demonstration source.
           </p>
           <div class="stat-grid" id="agency-stats">
@@ -541,7 +541,6 @@
       </form>
     </dialog>
     <div id="toast" class="toast" role="status" hidden></div>
-    <script type="module" src="/static/app.js?v=20261027-duopra-r9-personal"></script>
-    <script type="module" src="/static/harness.js?v=20261106-webtools-safe"></script>
+    <script type="module" src="/static/app.js?v=20261201-sglang-preview"></script>
   </body>
 </html>

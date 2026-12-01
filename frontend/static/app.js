@@ -4,7 +4,7 @@ import { AudioPlayer, encode } from "./audio.js?v=20261027-duopra-r9-personal";
 import { MicrophoneCapture } from "./capture.js?v=20261027-duopra-r9-personal";
 import { MicrophoneWaveform } from "./waveform.js?v=20261027-duopra-r9-personal";
 import { AgencyPanel } from "./agency.js?v=20261027-duopra-r9-personal";
-import { Capabilities } from "./capabilities.js?v=20261027-duopra-r9-personal";
+import { Capabilities } from "./capabilities.js?v=20261201-sglang-preview";
 import { ToolCalls } from "./toolcalls.js?v=20261027-duopra-r9-personal";
 import { pressable } from "./motion.js?v=20261027-duopra-r9-personal";
 import { PersonalOrganizer } from "./personal.js?v=20261027-duopra-r9-personal";
@@ -62,9 +62,31 @@ const toolCalls = new ToolCalls({
   usage: (used) => capabilities.setUsage(used),
   connected: () => capabilities.toolsConnected,
 });
-const organizer = new PersonalOrganizer({root:$("personal-panel"),permitted:()=>capabilities.personalAuthorized,
-  authorize:allowed=>{capabilities.personalAuthorized=allowed;if(state.connected)send({type:"tools_authorize",allowed});capabilities.renderTools();}});
-window.addEventListener("duplex-personal-open",()=>agency.openTab("personal"));
+let organizer;
+window.addEventListener("duplex-personal-open", () => {
+  if (!capabilities.voiceOnly) agency.openTab("personal");
+});
+window.addEventListener("duplex-capabilities", () => {
+  if (!capabilities.loadedAt) return;
+  const preview = capabilities.voiceOnly;
+  $("frontend-model-name").textContent = preview ? t("sglangVoicePreview") : "DUOPRA · AUDIO · FULL-DUPLEX AGENCY";
+  const headline = $("frontend-headline-accent");
+  headline.dataset.i18n = preview ? "headlineVoicePreview" : "headlineAccent";
+  headline.textContent = t(headline.dataset.i18n);
+  for (const id of ["calls-section", "hud-actions-cell", "agency-tool-hint", "personal-tab", "harness-launch"]) {
+    const node = $(id);
+    if (node) node.hidden = preview;
+  }
+  if (preview && agency.tab === "personal") agency.showTab("capabilities");
+  agency.moveIndicator();
+  if (!preview && !organizer) {
+    organizer = new PersonalOrganizer({root:$("personal-panel"),permitted:()=>capabilities.personalAuthorized,
+      authorize:allowed=>{capabilities.personalAuthorized=allowed;if(state.connected)send({type:"tools_authorize",allowed});capabilities.renderTools();}});
+    void import("./harness.js?v=20261106-webtools-safe");
+  }
+  if (!capabilities.supportsAudioFile && state.mode === "file") setMode("audio");
+  else render();
+});
 const player = new AudioPlayer({
   ack: (message) => send(agency.playbackAck(message)),
   // A short first buffer: here latency is dominated by the model, so waiting
@@ -156,7 +178,9 @@ function render() {
       "aria-pressed",
       String(button.dataset.mode === state.mode),
     );
-    button.disabled = busy || state.checkingSettings || state.configured === null;
+    const file = button.dataset.mode === "file";
+    button.hidden = file && !capabilities.supportsAudioFile;
+    button.disabled = button.hidden || busy || state.checkingSettings || state.configured === null || (file && !capabilities.loadedAt);
   }
   moveModeIndicator();
   $("start-button").hidden = state.connected;
@@ -247,6 +271,7 @@ function elapsed() {
 }
 function setMode(mode) {
   if (state.connected || state.connecting || state.stopping) return;
+  if (mode === "file" && !capabilities.supportsAudioFile) return;
   state.mode = mode;
   state.uploadState = "";
   $("preview-audio").pause();
@@ -304,9 +329,9 @@ async function chooseMode(mode) {
   }
 }
 async function chooseAudio() {
-  if (state.connected || state.connecting || state.stopping) return;
+  if (!capabilities.supportsAudioFile || state.connected || state.connecting || state.stopping) return;
   if (!(await requireSettings())) return;
-  if (state.connected || state.connecting || state.stopping) return;
+  if (!capabilities.supportsAudioFile || state.connected || state.connecting || state.stopping) return;
   $("audio-file").click();
 }
 async function startSession() {
@@ -378,7 +403,7 @@ async function startSession() {
   }
 }
 async function connect(epoch) {
-  await organizer.ready;
+  await organizer?.ready;
   return new Promise((resolve, reject) => {
     const source = state.mode === "file" ? "audio_file" : "live";
     const url = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
@@ -386,7 +411,7 @@ async function connect(epoch) {
     url.searchParams.set("source", source);
     const initialTools = capabilities.sessionTools();
     if (initialTools !== null) url.searchParams.set("initial_tools", JSON.stringify(initialTools));
-    url.searchParams.set("personal_authorized",String(capabilities.personalAuthorized));
+    if (!capabilities.voiceOnly) url.searchParams.set("personal_authorized",String(capabilities.personalAuthorized));
     const socket = new WebSocket(url.href);
     state.socket = socket;
     let settled = false;
@@ -407,8 +432,8 @@ async function connect(epoch) {
         return;
       }
       capabilities.handle(message);
-      organizer.syncAuthorization();
-      if(message.type==="tool_event"&&message.event?.type==="completed"&&/^(calendar|task)\./.test(message.event.tool||""))void organizer.refresh();
+      organizer?.syncAuthorization();
+      if(message.type==="tool_event"&&message.event?.type==="completed"&&/^(calendar|task)\./.test(message.event.tool||""))void organizer?.refresh();
       if (message.type === "ready") {
         capture.firstUnitSamples = Number(message.native_first_samples) || 16560;
         agency.setSession(message);
@@ -538,7 +563,7 @@ async function stopSession(notifyServer = true) {
   }
 }
 async function selectFile(file) {
-  if (!file || state.connected || state.connecting || state.stopping) return;
+  if (!file || !capabilities.supportsAudioFile || state.connected || state.connecting || state.stopping) return;
   if (file.size > 10 * 1024 * 1024) {
     notify(t("fileTooLarge"), true);
     return;
@@ -549,7 +574,7 @@ async function selectFile(file) {
     return;
   }
   if (!(await requireSettings())) return;
-  if (state.connected || state.connecting || state.stopping) return;
+  if (!capabilities.supportsAudioFile || state.connected || state.connecting || state.stopping) return;
   if (state.fileUrl) URL.revokeObjectURL(state.fileUrl);
   state.file = file;
   state.fileUrl = URL.createObjectURL(file);
@@ -843,7 +868,7 @@ for (const button of document.querySelectorAll(".pressable")) pressable(button);
 window.addEventListener("resize", moveModeIndicator);
 document.fonts?.ready.then(moveModeIndicator);
 // Live objects for visual checks from the console; nothing here fabricates data.
-window.duplexDebug = { state, presence, agency, capabilities, toolCalls, player, organizer, setPhase };
+window.duplexDebug = { state, presence, agency, capabilities, toolCalls, player, get organizer() { return organizer; }, setPhase };
 requestAnimationFrame(animate);
 renderTheme();
 render();

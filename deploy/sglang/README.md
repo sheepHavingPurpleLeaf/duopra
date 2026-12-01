@@ -2,6 +2,29 @@
 
 This experiment runs the native MiniCPM-o full-duplex pipeline on one NVIDIA GPU with the original Duopra Safetensors. It uses the SGLang-Omni WebSocket on loopback. The existing Duopra browser, authentication, and default NVIDIA runtime have their own entry points.
 
+## Live Duopra browser preview
+
+The opt-in preview serves the existing Duopra interface over SGLang-Omni. It supports microphone conversations, audio-file replay, captions, and playback cancellation. A single live session owns the preview. Set the voice reference at model startup so both the speaker embedding and waveform decoder use the same WAV.
+
+With the patches from the next section applied, start SGLang in its CUDA environment. Set `reference_wav` and `model_dir` to absolute paths readable by the GPU service. Keep the personal WAV outside the source checkout and web root.
+
+```bash
+DUOPRA_SGLANG_PARITY=1 DUOPRA_SGLANG_BF16_PROJECTOR=1 \
+  sgl-omni serve --model-path "$model_dir" --variant session --enable-realtime \
+  --host 127.0.0.1 --port 23480 --reference_audio "$reference_wav" \
+  --max_sessions 1 --thinker.engine.dtype bfloat16 --talker.engine.dtype bfloat16 \
+  --sampling.greedy true --sampling.force_listen_count 0 --sampling.max_new_tokens_per_unit 50 \
+  --window.sliding_window_mode off
+```
+
+Run the bridge from the Duopra checkout with the project's Python dependencies. Use the same-machine loopback address or the local end of an SSH forward if the GPU is remote.
+
+```bash
+python backend/sglang_preview.py --port 23482 --upstream http://127.0.0.1:23480
+```
+
+Open [localhost:23482](http://localhost:23482), allow the microphone, and start a conversation. For private remote HTTPS access, set `DUOPRA_TAILNET_USER` and `DUOPRA_PUBLIC_ORIGIN` on the bridge and [serve its loopback port with Tailscale](https://tailscale.com/docs/features/tailscale-serve#identity-headers). The bridge verifies the authenticated account for both HTTP and WebSocket traffic. Use the exact HTTPS origin, including the port.
+
 ## Reproduce
 
 Use SGLang-Omni commit `3ca67c18c90233017d7f6aae9a1d6cd70e2319a8` and Duopra weights at `4fa4bdd10242b3d1ae2ac99875547e24a5847efc`. The AutoDL environment used SGLang 0.5.23, Torch 2.14.1+cu130, FlashInfer 0.7.2, and a CUDA 13 toolkit. The original Duopra baseline used Torch 2.8.0+cu128 and Transformers 4.57.6.

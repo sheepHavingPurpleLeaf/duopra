@@ -21,17 +21,20 @@ diff --git a/sglang_omni/models/minicpm_o/components/sglang_talker.py b/sglang_o
  
  
  class MiniCPMOTalkerForCausalLM(nn.Module):
-@@ -77,6 +82,9 @@
+@@ -77,6 +82,12 @@
          )
          self.emb_text = nn.Embedding(int(cfg["num_text_tokens"]), hidden_size)
          self.projector_semantic = MiniCPMTTSProjector(int(cfg["llm_dim"]), hidden_size)
-+        self.duopra_projection = environ.get("DUOPRA_SGLANG_PARITY") == "1"
++        self.duopra_projection = (
++            environ.get("DUOPRA_SGLANG_PARITY") == "1"
++            and environ.get("DUOPRA_SGLANG_BF16_PROJECTOR") != "1"
++        )
 +        if self.duopra_projection:
 +            self.projector_semantic.float()
          self.emb_code = nn.Embedding(self.num_audio_tokens, hidden_size)
          self.head_code = nn.Linear(hidden_size, self.num_audio_tokens, bias=False)
  
-@@ -200,8 +208,26 @@
+@@ -200,8 +211,26 @@
                  parameter is not None
              ), f"Unexpected MiniCPM-o tts checkpoint weight {name!r}"
              loader = getattr(parameter, "weight_loader", default_weight_loader)
