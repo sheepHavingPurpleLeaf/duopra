@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import statistics
 import time
+from urllib.parse import urlencode
 import wave
 
 import httpx
@@ -38,7 +39,12 @@ async def run(args):
                 assert proof['ready'] and proof['proof']['backend'] == 'nvidia-cuda'
                 assert proof['proof']['model_variant'] == 'Duopra'
                 assert proof['proof']['final_projector_loaded']
-        async with websockets.connect(f'ws://127.0.0.1:{args.port}/ws', origin=origin,
+        ws_url = f'ws://127.0.0.1:{args.port}/ws'
+        if args.fixture_tool:
+            query = urlencode({'fixture_tools': '1', 'initial_tools': json.dumps([args.fixture_tool]),
+                               'personal_authorized': 'false'})
+            ws_url = f'{ws_url}?{query}'
+        async with websockets.connect(ws_url, origin=origin,
                                       max_size=4 * 1024 * 1024, open_timeout=120) as ws:
             while True:
                 message = json.loads(await ws.recv())
@@ -47,6 +53,11 @@ async def run(args):
                 if message['type'] == 'ready':
                     break
             result['checks']['websocket_ready'] = True
+            if args.fixture_tool:
+                state = message['tool_state']
+                assert state['executor_mode'] == 'fixture' and not state['personal_authorized']
+                assert [tool['name'] for tool in state['hot_tools']] == [args.fixture_tool]
+                result['fixture_tool'] = args.fixture_tool
             result['framing'] = {k: message[k] for k in
                                  ('native_first_samples', 'native_subsequent_samples')}
             assert result['framing'] == {'native_first_samples': 16560, 'native_subsequent_samples': 16000}
@@ -218,6 +229,7 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, default=23479)
     parser.add_argument('--audio', help='WAV containing real speech')
     parser.add_argument('--transport', choices=('upload', 'stream'), default='upload')
+    parser.add_argument('--fixture-tool', help='Expose one configured tool in offline fixture mode')
     parser.add_argument('--speech-end-offset-seconds', type=float,
                         help='Stream only. Measure first non-silent playback receipt after sending '
                              'the 100 ms PCM packet containing this final speech offset in the WAV.')
@@ -227,6 +239,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if not args.audio and not args.organizer_phase:
         parser.error('--audio or --organizer-phase is required')
+    if args.fixture_tool and args.organizer_phase:
+        parser.error('--fixture-tool requires audio replay')
     if args.speech_end_offset_seconds is not None and (
             args.transport != 'stream' or args.organizer_phase
             or not math.isfinite(args.speech_end_offset_seconds * PCM_PACKETS_PER_SECOND)

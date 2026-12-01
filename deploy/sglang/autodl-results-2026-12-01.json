@@ -1,0 +1,117 @@
+{
+  "date": "2026-12-01",
+  "device": {
+    "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "driver": "595.104.02",
+    "compute_capability": "12.0",
+    "memory_total_mib": 97887
+  },
+  "input": {
+    "model_revision": "4fa4bdd10242b3d1ae2ac99875547e24a5847efc",
+    "repository_audio": "docs/assets/audio/correction-user.mp3",
+    "fixture_wav_sha256": "ff5027107e078846bbc6f1d5ab6244557c0441fcb146f9279153430a357ed2a5",
+    "equal_replay_pcm_sha256": "695774e9fe01055d3a8c85507bb09596834c6ba8eab2c6c8159e4b6294c4ebaa",
+    "replay_pcm_bytes": 1104000,
+    "input_rate_hz": 16000,
+    "packet_ms": 100,
+    "speech_end_seconds": 13.84,
+    "postroll_seconds": 20,
+    "non_silent_peak": 0.001
+  },
+  "original": {
+    "revision": "331a8904b2dcffda342a586d4d847dd1211c0bdf",
+    "benchmark_revision": "d4e1d3f89a2eb0fd18888d5a13890a8c850f7295",
+    "first_non_silent_after_speech_end_packet_ms": 1945.43,
+    "unit_count": 19,
+    "unit_compute_p50_ms": 226.79,
+    "speech_rtf_synchronized_compute": 0.59764,
+    "first_response_seconds": 5.28,
+    "device_peak_memory_mib": 40000,
+    "fresh_reconnect_passed": true,
+    "tool_call_injected_and_spoken_result": true,
+    "voice_takeover_fixture": "Full-Duplex-Bench v1.0 synthetic_user_interruption/10",
+    "voice_takeover_overlap_ms": 1185.33,
+    "model_cancelled_and_followup_completed": true
+  },
+  "original_paired_fixtures": {
+    "warmup_replays": 1,
+    "timed_replays": 2,
+    "device_peak_memory_mib": 40578,
+    "trials": [
+      {
+        "first_non_silent_after_speech_end_packet_ms": 2795.07,
+        "unit_compute_p50_ms": 218.85,
+        "speech_rtf_synchronized_compute": 0.62591,
+        "first_response_seconds": 2.68,
+        "reconnect_passed": true
+      },
+      {
+        "first_non_silent_after_speech_end_packet_ms": 1861.36,
+        "unit_compute_p50_ms": 227.27,
+        "speech_rtf_synchronized_compute": 0.56722,
+        "first_response_seconds": 4.28,
+        "reconnect_passed": true
+      }
+    ]
+  },
+  "sglang_stock": {
+    "revision": "3ca67c18c90233017d7f6aae9a1d6cd70e2319a8",
+    "first_non_silent_after_speech_end_packet_ms": 2116.17,
+    "unit_count": 35,
+    "unit_ready_to_finished_p50_ms": 94.77,
+    "unit_ready_to_finished_p95_ms": 8543.46,
+    "voice_units_admitted_to_finished_p50_ms": 325.52,
+    "voice_unit_wall_rtf": 0.38622,
+    "first_response_seconds": 2.64,
+    "total_response_seconds": 7,
+    "device_peak_memory_mib": 31490,
+    "continuous_protocol_passed": true,
+    "input_output_overlap_observed": true
+  },
+  "sglang_fp32_replay": {
+    "thinker_dtype": "float32",
+    "thinker_kv_dtype": "float32",
+    "thinker_attention": "torch_native",
+    "first_unit_ms": 1035,
+    "later_unit_ms": 1000,
+    "fp32_projector_tensors_verified": 4,
+    "first_non_silent_after_speech_end_packet_ms": 2722.23,
+    "unit_count": 35,
+    "unit_ready_to_finished_p50_ms": 150.68,
+    "unit_ready_to_finished_p95_ms": 994.24,
+    "voice_units_admitted_to_finished_p50_ms": 518.61,
+    "voice_unit_wall_rtf": 0.49525,
+    "first_response_seconds": 3.04,
+    "device_peak_memory_mib": 48940,
+    "continuous_protocol_passed_with_first_unit_cadence": true,
+    "input_output_overlap_observed": true,
+    "fixture_call_observed": false
+  },
+  "sglang_fp32_qualified_fixtures": {
+    "thinker_dtype": "float32",
+    "thinker_kv_dtype": "float32",
+    "thinker_attention": "torch_native",
+    "warmup_replays": 1,
+    "timed_replays": 1,
+    "warmup_first_non_silent_after_speech_end_packet_ms": 2701.78,
+    "first_unit_ms": 1035,
+    "later_unit_ms": 1000,
+    "first_non_silent_after_speech_end_packet_ms": 2695.37,
+    "unit_count": 35,
+    "unit_ready_to_finished_p50_ms": 162.24,
+    "unit_ready_to_finished_p95_ms": 1446.96,
+    "voice_units_admitted_to_finished_p50_ms": 491.41,
+    "voice_unit_wall_rtf": 0.50547,
+    "first_response_seconds": 2.68,
+    "device_peak_memory_mib": 49076,
+    "continuous_protocol_passed_with_first_unit_cadence": true,
+    "corrected_currency_call_submitted_unit": 19,
+    "currency_result_injected_unit": 20,
+    "currency_result_spoken_unit": 20,
+    "fixture_call_injected_and_spoken_result": true,
+    "public_transcript_private_markers_found": false,
+    "voice_takeover_fixture": "Full-Duplex-Bench v1.0 synthetic_user_interruption/10",
+    "voice_takeover_overlap_ms": 719.42,
+    "model_cancelled_and_followup_completed": true
+  }
+}

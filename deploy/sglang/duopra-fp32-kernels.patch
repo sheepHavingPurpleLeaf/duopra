@@ -1,0 +1,48 @@
+diff --git a/sglang_omni/vendor/sglang/layers.py b/sglang_omni/vendor/sglang/layers.py
+--- a/sglang_omni/vendor/sglang/layers.py
++++ b/sglang_omni/vendor/sglang/layers.py
+@@ -5,12 +5,17 @@
+ Patches applied to RMSNorm.forward_cuda:
+   - Empty tensor early return (avoids CUDA kernel launch on zero-element tensors)
+   - dtype mismatch fallback when residual or post_residual_addition differ from x.dtype
++  - FP32 native path for the Duopra parity profile
++
++The Duopra profile also bypasses the half-only fused Q/K norm lookup.
+ """
+ 
+ from __future__ import annotations
+ 
++from os import environ
+ from typing import Optional, Tuple, Union
+ 
++import sglang.srt.models.utils as _sglang_models_utils
+ import torch
+ from sglang.srt.layers.activation import SiluAndMul
+ from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+@@ -68,7 +73,9 @@
+                 residual = residual + post_residual_addition
+             return x, residual
+         return x
+-    if residual is not None and residual.dtype != x.dtype:
++    if (x.dtype == torch.float32 and environ.get("DUOPRA_SGLANG_PARITY") == "1") or (
++        residual is not None and residual.dtype != x.dtype
++    ):
+         return self.forward_native(
+             x,
+             residual,
+@@ -92,6 +99,15 @@
+ 
+ 
+ RMSNorm.forward_cuda = _patched_forward_cuda
++
++if environ.get("DUOPRA_SGLANG_PARITY") == "1":
++    _original_can_use_fused_qk_norm = _sglang_models_utils.can_use_fused_inplace_qknorm
++
++    def _can_use_fused_qk_norm(head_dim: int, dtype: torch.dtype) -> bool:
++        # SGLang 0.5.23 would try to compile this kernel before falling back.
++        return dtype != torch.float32 and _original_can_use_fused_qk_norm(head_dim, dtype)
++
++    _sglang_models_utils.can_use_fused_inplace_qknorm = _can_use_fused_qk_norm
+ 
+ __all__ = [
+     "AttentionType",

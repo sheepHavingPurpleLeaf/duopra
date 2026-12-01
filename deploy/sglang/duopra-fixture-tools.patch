@@ -1,0 +1,321 @@
+diff --git a/sglang_omni/models/minicpm_o/duopra_fixture_tools.py b/sglang_omni/models/minicpm_o/duopra_fixture_tools.py
+new file mode 100644
+--- /dev/null
++++ b/sglang_omni/models/minicpm_o/duopra_fixture_tools.py
+@@ -0,0 +1,154 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Optional local Duopra observation loop for one read-only replay fixture."""
++
++from __future__ import annotations
++
++import json
++import os
++from pathlib import Path
++import stat
++from typing import TYPE_CHECKING
++
++if TYPE_CHECKING:
++    from transformers import PreTrainedTokenizerBase
++
++TOOL = "currency.get_exchange_rate"
++
++
++class DuopraFixtureTools:
++    def __init__(
++        self, tokenizer: PreTrainedTokenizerBase, session_id: str, directory: str
++    ) -> None:
++        from server import TokenRouter
++        from temporal_context import SessionClock
++        from tool_runtime import Catalog, Executor, ToolSession
++
++        class FixtureCatalog(Catalog):
++            def discover(self, query: str, top_k: int = 3) -> list[dict]:
++                hits = super().discover(query, top_k=8)
++                fixture_hits = [hit for hit in hits if hit["name"] == TOOL]
++                if not fixture_hits and hits and hits[0]["name"] == "currency.reference":
++                    # The production currency tool knows terms such as EUR/USD.
++                    # Return the replay fixture for that lookup instead.
++                    fixture_hits = super().discover(TOOL, top_k=1)
++                return fixture_hits[:top_k]
++
++        catalog = FixtureCatalog(custom_dir=Path(directory))
++        if len(catalog.custom) != 1:
++            raise ValueError("Duopra fixture directory must contain exactly one tool")
++        fixture = catalog.custom[0]
++        if (
++            fixture["name"] != TOOL
++            or not fixture["read_only"]
++            or fixture["endpoint"] is not None
++        ):
++            raise ValueError("Duopra fixture must be the local read-only currency tool")
++
++        self.tokenizer = tokenizer
++        self.router = TokenRouter(tokenizer)
++        self.clock = SessionClock(enabled=True)
++        self.backend_markers = {
++            tokenizer.convert_tokens_to_ids(marker)
++            for marker in ("<backend>", "</backend>")
++        }
++        self.expected = fixture["example"]
++        audit_path = os.environ.get("DUOPRA_SGLANG_TOOL_EVENTS")
++        self.audit_path = Path(audit_path) if audit_path else None
++        self.event_cursor = 0
++        self.session = ToolSession(
++            session_id,
++            catalog,
++            initial_tools=[TOOL],
++            executor=Executor(catalog, mode="fixture"),
++            discovery_mode="function",
++        )
++        self.session.authorize_personal(False)
++        self.session.expose([TOOL])
++
++    def input_ids(self, unit_index: int) -> list[int]:
++        observations = self.clock.before_input_unit(unit_index)
++        observations.extend(self.session.before_input_unit(unit_index))
++        self.record_events()
++        return self.tokenizer.encode("".join(observations), add_special_tokens=False) if observations else []
++
++    def observe(self, ids: list[int], unit_index: int, *, quarantined: bool) -> None:
++        from discovery_function import NAME as DISCOVERY_NAME
++        from tool_runtime import ToolError
++
++        if self.backend_markers.intersection(ids) or quarantined:
++            self.router.inside = False
++            self.router.private.clear()
++            self.router.quarantined = True
++            # Observe EOS even while suppressed so the next real turn can recover.
++            self.router.feed(ids)
++            if self.router.inside:
++                self.router.inside = False
++                self.router.private.clear()
++                self.router.quarantined = True
++            return
++        parsed = self.router.feed(ids)
++        if not parsed["errors"]:
++            for action in parsed["actions"]:
++                op = action.get("op")
++                if op == "select" or (op == "call" and action.get("tool") in (TOOL, DISCOVERY_NAME)):
++                    try:
++                        self.session.submit_private(json.dumps(action), unit_index)
++                    except ToolError as error:
++                        self.session.report_error(error, action=action)
++        self.record_events()
++
++    def cancel(self, *, quarantined: bool) -> None:
++        self.session.cancel("rewind_or_interrupt")
++        if self.session.unit_index < 0:
++            self.session.authorize_personal(False)
++            self.session.expose([TOOL])
++        self.router.inside = False
++        self.router.private.clear()
++        self.router.quarantined = quarantined or self.router.quarantined
++        self.record_events()
++
++    def close(self) -> None:
++        self.session.close()
++        self.record_events()
++
++    def record_events(self) -> None:
++        if self.audit_path is None:
++            return
++        events = self.session.events_since(self.event_cursor)
++        records = []
++        for event in events:
++            kind = event["type"]
++            if kind not in {"selected", "submitted", "completed", "injected", "failed", "cancelled", "rejected"}:
++                continue
++            if kind == "injected" and event["action_kind"] not in ("call", "select"):
++                continue
++            record = {
++                key: event[key]
++                for key in ("type", "seq", "session_id", "unit_index", "execution_id", "delivered_unit")
++                if key in event
++            }
++            if kind == "selected":
++                record["offered_fixture"] = any(candidate["name"] == TOOL for candidate in event["candidates"])
++            elif kind == "injected" and event["action_kind"] == "select":
++                record["type"] = "selection_injected"
++            elif kind == "submitted":
++                record["matches_fixture_arguments"] = event["arguments"] == self.expected["arguments"]
++            elif kind == "completed":
++                payload = event["payload"]
++                record["matches_fixture_result"] = (
++                    payload.get("is_fixture") is True and payload.get("result") == self.expected["result"]
++                )
++            records.append(record)
++        if records:
++            fd = os.open(
++                self.audit_path,
++                os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
++                0o600,
++            )
++            with os.fdopen(fd, "a", encoding="utf-8") as output:
++                mode = os.fstat(output.fileno()).st_mode
++                if not stat.S_ISREG(mode) or mode & 0o077:
++                    raise ValueError("Duopra fixture event log must be a private regular file")
++                output.write("".join(json.dumps(record) + "\n" for record in records))
++        if events:
++            self.event_cursor = events[-1]["seq"]
+diff --git a/sglang_omni/models/minicpm_o/session_adapters.py b/sglang_omni/models/minicpm_o/session_adapters.py
+--- a/sglang_omni/models/minicpm_o/session_adapters.py
++++ b/sglang_omni/models/minicpm_o/session_adapters.py
+@@ -20,6 +20,7 @@
+     UNIT_MS,
+     PerceptionStepPlan,
+ )
++from sglang_omni.models.minicpm_o.duopra_fixture_tools import DuopraFixtureTools
+ from sglang_omni.models.minicpm_o.native_config import (
+     MAX_DRAIN_UNITS,
+     MiniCPMODuplexPipelineConfig,
+@@ -109,9 +110,12 @@
+         self.private_tokens = PrivateOutputTokens.from_tokenizer(
+             tokenizer, self.special, vocab_size
+         )
++        self.fixture_directory = environ.get("DUOPRA_SGLANG_TOOL_FIXTURE")
++        if self.fixture_directory and self.private_tokens is None:
++            raise ValueError("Duopra fixture tools require DUOPRA_SGLANG_PARITY=1")
+ 
+     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
+-        self.states[session_identity] = MiniCPMOThinkerSessionState(
++        state = MiniCPMOThinkerSessionState(
+             sampling=MiniCPMODuplexSampling.model_validate(
+                 {
+                     key: request.params[key]
+@@ -121,9 +125,18 @@
+             speech_detector=StatelessVAD(),
+             private_output=PrivateOutputState() if self.private_tokens else None,
+         )
++        if self.fixture_directory:
++            state.fixture_tools = DuopraFixtureTools(
++                self.tokenizer,
++                f"{session_identity.id}:{session_identity.open_index}",
++                self.fixture_directory,
++            )
++        self.states[session_identity] = state
+ 
+     def close(self, session_identity: SessionIdentity) -> None:
+-        self.states.pop(session_identity, None)
++        state = self.states.pop(session_identity, None)
++        if state is not None and state.fixture_tools is not None:
++            state.fixture_tools.close()
+ 
+     def control(self, session_identity: SessionIdentity, event: TimedChunk) -> None:
+         if control_type(event) == INTERRUPT:
+@@ -137,10 +150,16 @@
+             self.cut_reply(state, keep_through_unit_of(event))
+             if state.private_output is not None and state.private_output.private_turn:
+                 state.private_output.quarantine()
++            if state.fixture_tools is not None:
++                assert state.private_output is not None
++                state.fixture_tools.cancel(quarantined=state.private_output.quarantined)
+         elif control_type(event) == TRUNCATE:
+             state = self.states[session_identity]
+             if state.is_latest_reply_ended:
+-                self.cut_reply(state, keep_through_unit_of(event))
++                rewound = self.cut_reply(state, keep_through_unit_of(event))
++                if rewound and state.fixture_tools is not None:
++                    assert state.private_output is not None
++                    state.fixture_tools.cancel(quarantined=state.private_output.quarantined)
+             else:
+                 # note (ruoyu): The truncate names a reply that ended, but the model may already have begun the next one, whose units the client will hear.
+                 pass
+@@ -149,7 +168,7 @@
+ 
+     def cut_reply(
+         self, state: MiniCPMOThinkerSessionState, keep_through_unit: int | None
+-    ) -> None:
++    ) -> bool:
+         """Drop the latest reply's spoken units past keep_through_unit: the next unit rewinds the session to where the first of them began, refills that unit as the official forced listen, turn_eos first when the turn was open before it, and re-feeds every later unit's own ids followed by a listen, so the user's audio of those seconds stays in context."""
+         dropped_positions = [
+             position
+@@ -159,7 +178,7 @@
+             and unit.unit_index > keep_through_unit
+         ]
+         if not dropped_positions:
+-            pass
++            return False
+         else:
+             first_dropped_unit = state.reply_units[dropped_positions[0]]
+             if state.private_output is not None:
+@@ -197,6 +216,7 @@
+             )
+             for position in dropped_positions:
+                 state.reply_units[position].is_spoken = False
++        return True
+ 
+     def prepare_unit(
+         self,
+@@ -267,7 +287,13 @@
+             suffix = [self.special.turn_eos]
+         else:
+             suffix = []
+-        token_ids = [*prefix, *plan["token_ids"], *suffix]
++        perception_token_ids = plan["token_ids"]
++        if state.fixture_tools is not None:
++            # Backend observations follow perception and remain in retained/refilled KV.
++            perception_token_ids = [
++                *perception_token_ids, *state.fixture_tools.input_ids(chunk.seq)
++            ]
++        token_ids = [*prefix, *perception_token_ids, *suffix]
+         perception_embedding_spans = [
+             EmbeddingSpan(
+                 start=span["token_start"],
+@@ -319,7 +345,7 @@
+             # note (0xtoward): The last <unit> is the unit's own; a system prompt ahead of it may spell one.
+             unit_token_index=max(
+                 index
+-                for index, token_id in enumerate(token_ids)
++                for index, token_id in enumerate(token_ids[: len(prefix) + len(plan["token_ids"])])
+                 if token_id == self.special.unit
+             ),
+             unit_embedding_spans=spans,
+@@ -329,7 +355,7 @@
+             is_interrupted=is_interrupted,
+             hears_user=hears_user,
+             unit_index=chunk.seq,
+-            perception_token_ids=plan["token_ids"],
++            perception_token_ids=perception_token_ids,
+             perception_embedding_spans=perception_embedding_spans,
+             is_turn_ended_at_start=state.is_turn_ended,
+             generated_history_at_start=list(state.generated_history),
+@@ -403,6 +429,7 @@
+         if state.private_output is not None:
+             assert self.private_tokens is not None
+             private_turn_at_start = state.private_output.private_turn
++            quarantined_at_start = state.private_output.quarantined
+             public_ids, talker_conditions, public_eos = (
+                 state.private_output.filter_unit(
+                     self.private_tokens,
+@@ -412,6 +439,12 @@
+                     data.talker_conditions,
+                 )
+             )
++            if state.fixture_tools is not None and not data.is_interrupted:
++                state.fixture_tools.observe(
++                    output_token_ids,
++                    data.unit_index,
++                    quarantined=quarantined_at_start or state.private_output.quarantined,
++                )
+         is_turn_ending = data.is_interrupted or public_eos
+         if not data.is_interrupted and public_eos:
+             state.drain_units_left = MAX_DRAIN_UNITS
+diff --git a/sglang_omni/models/minicpm_o/thinker_state.py b/sglang_omni/models/minicpm_o/thinker_state.py
+--- a/sglang_omni/models/minicpm_o/thinker_state.py
++++ b/sglang_omni/models/minicpm_o/thinker_state.py
+@@ -9,6 +9,7 @@
+ import torch
+ 
+ from sglang_omni.audio.vad import StatelessVAD
++from sglang_omni.models.minicpm_o.duopra_fixture_tools import DuopraFixtureTools
+ from sglang_omni.models.minicpm_o.native_config import MiniCPMODuplexSampling
+ from sglang_omni.models.minicpm_o.private_output import PrivateOutputState
+ from sglang_omni.scheduling.sglang_backend.history_cut import HistoryCut
+@@ -39,6 +40,7 @@
+     is_prefix_pending: bool = True
+     is_interrupt_pending: bool = False
+     private_output: PrivateOutputState | None = None
++    fixture_tools: DuopraFixtureTools | None = None
+     # Note (ruoyu): After a client stop the model, hearing only silence, resumes the stopped answer, so every unit listens until one carries the user's voice.
+     is_listen_held: bool = False
+     # note (luojiaxuan): One detector per session, since silero carries its recurrent state from one frame to the next.

@@ -1,0 +1,439 @@
+diff --git a/sglang_omni/models/minicpm_o/native_thinker_model_runner.py b/sglang_omni/models/minicpm_o/native_thinker_model_runner.py
+--- a/sglang_omni/models/minicpm_o/native_thinker_model_runner.py
++++ b/sglang_omni/models/minicpm_o/native_thinker_model_runner.py
+@@ -169,6 +169,8 @@
+                     .detach()
+                     .clone()
+                 )
++                if data.thinker_state.private_output is not None:
++                    data.talker_condition_positions.append(data.generation_steps - 1)
+                 data.talker_conditions.append(
+                     (
+                         pending_token_id,
+diff --git a/sglang_omni/models/minicpm_o/private_output.py b/sglang_omni/models/minicpm_o/private_output.py
+new file mode 100644
+--- /dev/null
++++ b/sglang_omni/models/minicpm_o/private_output.py
+@@ -0,0 +1,148 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Duopra's registered private delimiters are never spoken or transcribed."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from os import environ
++from typing import TYPE_CHECKING, TypeVar
++
++if TYPE_CHECKING:
++    from transformers import PreTrainedTokenizerBase
++
++    from sglang_omni.models.minicpm_o.special_tokens import MiniCPMOSpecialTokenIds
++
++Condition = TypeVar("Condition")
++
++
++@dataclass(frozen=True)
++class PrivateOutputTokens:
++    closing_by_opening: dict[int, int]
++    closing: frozenset[int]
++    controls: frozenset[int]
++    terminators: frozenset[int]
++    turn_eos: int
++
++    @classmethod
++    def from_tokenizer(
++        cls,
++        tokenizer: PreTrainedTokenizerBase,
++        special: MiniCPMOSpecialTokenIds,
++        vocab_size: int,
++    ) -> PrivateOutputTokens | None:
++        if environ.get("DUOPRA_SGLANG_PARITY") != "1":
++            return None
++        markers = ("<delegate>", "</delegate>", "<backend>", "</backend>")
++        ids = [tokenizer.convert_tokens_to_ids(marker) for marker in markers]
++        if any(
++            not isinstance(token_id, int)
++            or not 0 <= token_id < vocab_size
++            or token_id == tokenizer.unk_token_id
++            for token_id in ids
++        ) or len(set(ids)) != len(markers):
++            raise ValueError(
++                "Duopra private delimiters are not distinct checkpoint tokens"
++            )
++        delegate, end_delegate, backend, end_backend = ids
++        return cls(
++            {delegate: end_delegate, backend: end_backend},
++            frozenset((end_delegate, end_backend)),
++            frozenset(tokenizer.all_special_ids) | special.chunk_terminators,
++            special.chunk_terminators,
++            special.turn_eos,
++        )
++
++
++@dataclass
++class PrivateOutputState:
++    expected_close: int | None = None
++    quarantined: bool = False
++    private_turn: bool = False
++    public_turn: bool = False
++
++    def quarantine(self) -> None:
++        """Ambiguous history stays private until the model emits a turn EOS."""
++        self.expected_close = None
++        self.quarantined = True
++        self.private_turn = True
++        self.public_turn = False
++
++    def filter_unit(
++        self,
++        tokens: PrivateOutputTokens,
++        output_ids: list[int],
++        generated_ids: list[int],
++        condition_positions: list[int],
++        conditions: list[tuple[int, Condition, bool]],
++    ) -> tuple[list[int], list[tuple[int, Condition, bool]], bool]:
++        # The runner omits j=0 from generated text and speech conditioning;
++        # each hidden row describes its preceding sampled token, not this step's token.
++        generated_positions = [
++            i
++            for i in range(1, len(output_ids))
++            if output_ids[i] not in tokens.terminators
++        ]
++        expected_rows = [i for i in generated_positions if i + 1 < len(output_ids)]
++        if (
++            generated_ids != [output_ids[i] for i in generated_positions]
++            or condition_positions != expected_rows
++            or len(condition_positions) != len(conditions)
++            or any(
++                token_id != output_ids[i] or ends_turn != (token_id == tokens.turn_eos)
++                for i, (token_id, _, ends_turn) in zip(
++                    condition_positions, conditions, strict=True
++                )
++            )
++        ):
++            raise RuntimeError(
++                "Duopra private output could not be aligned to sampled tokens"
++            )
++
++        public_positions = set()
++        private_unit = self.private_turn
++        public_words = False
++        public_eos = False
++        for i, token_id in enumerate(output_ids):
++            if token_id == tokens.turn_eos:
++                if (
++                    self.expected_close is None
++                    and not self.quarantined
++                    and (self.public_turn or not self.private_turn)
++                ):
++                    public_positions.add(i)
++                    public_eos = True
++                elif self.public_turn:
++                    # Finish existing public speech without using private EOS conditioning.
++                    public_eos = True
++                self.expected_close = None
++                self.quarantined = self.private_turn = self.public_turn = False
++            elif self.quarantined:
++                continue
++            elif token_id in tokens.closing_by_opening:
++                private_unit = self.private_turn = True
++                if self.expected_close is not None:
++                    self.quarantined = True
++                else:
++                    self.expected_close = tokens.closing_by_opening[token_id]
++            elif token_id in tokens.closing:
++                private_unit = self.private_turn = True
++                if token_id == self.expected_close:
++                    self.expected_close = None
++                else:
++                    self.quarantined = True
++            elif self.expected_close is None:
++                public_positions.add(i)
++                if i > 0 and token_id not in tokens.controls:
++                    public_words = self.public_turn = True
++
++        if private_unit and not public_words:
++            public_positions.clear()
++        return (
++            [output_ids[i] for i in generated_positions if i in public_positions],
++            [
++                row
++                for i, row in zip(condition_positions, conditions, strict=True)
++                if i in public_positions
++            ],
++            public_eos,
++        )
+diff --git a/sglang_omni/models/minicpm_o/session_adapters.py b/sglang_omni/models/minicpm_o/session_adapters.py
+--- a/sglang_omni/models/minicpm_o/session_adapters.py
++++ b/sglang_omni/models/minicpm_o/session_adapters.py
+@@ -23,6 +23,10 @@
+     MiniCPMODuplexPipelineConfig,
+     MiniCPMODuplexSampling,
+     MiniCPMODuplexWindow,
++)
++from sglang_omni.models.minicpm_o.private_output import (
++    PrivateOutputState,
++    PrivateOutputTokens,
+ )
+ from sglang_omni.models.minicpm_o.special_tokens import (
+     MiniCPMOSpecialTokenIds,
+@@ -100,6 +104,9 @@
+             tokenizer, bad_token_ids=tuple(tokenizer.bad_token_ids)
+         )
+         self.states: dict[SessionIdentity, MiniCPMOThinkerSessionState] = {}
++        self.private_tokens = PrivateOutputTokens.from_tokenizer(
++            tokenizer, self.special, vocab_size
++        )
+ 
+     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
+         self.states[session_identity] = MiniCPMOThinkerSessionState(
+@@ -110,6 +117,7 @@
+                 }
+             ),
+             speech_detector=StatelessVAD(),
++            private_output=PrivateOutputState() if self.private_tokens else None,
+         )
+ 
+     def close(self, session_identity: SessionIdentity) -> None:
+@@ -125,6 +133,8 @@
+             state.drain_units_left = 0
+             state.is_latest_reply_ended = True
+             self.cut_reply(state, keep_through_unit_of(event))
++            if state.private_output is not None and state.private_output.private_turn:
++                state.private_output.quarantine()
+         elif control_type(event) == TRUNCATE:
+             state = self.states[session_identity]
+             if state.is_latest_reply_ended:
+@@ -150,6 +160,14 @@
+             pass
+         else:
+             first_dropped_unit = state.reply_units[dropped_positions[0]]
++            if state.private_output is not None:
++                if (
++                    state.private_output.private_turn
++                    or first_dropped_unit.private_turn_at_start
++                ):
++                    state.private_output.quarantine()
++                else:
++                    state.private_output.public_turn = False
+             refill_token_ids = (
+                 [self.special.listen]
+                 if first_dropped_unit.is_turn_ended_at_start
+@@ -373,12 +391,27 @@
+         else:
+             pass
+         output_token_ids = [int(token_id) for token_id in data.output_ids]
+-        ends_own_turn = not data.is_interrupted and (
+-            self.special.turn_eos in output_token_ids
+-            or any(ends_turn for _, _, ends_turn in data.talker_conditions)
+-        )
+-        is_turn_ending = data.is_interrupted or ends_own_turn
+-        if ends_own_turn:
++        native_eos = self.special.turn_eos in output_token_ids or any(
++            ends_turn for _, _, ends_turn in data.talker_conditions
++        )
++        public_eos = native_eos
++        public_ids = data.generated_unit_ids
++        talker_conditions = data.talker_conditions
++        private_turn_at_start = False
++        if state.private_output is not None:
++            assert self.private_tokens is not None
++            private_turn_at_start = state.private_output.private_turn
++            public_ids, talker_conditions, public_eos = (
++                state.private_output.filter_unit(
++                    self.private_tokens,
++                    output_token_ids,
++                    data.generated_unit_ids,
++                    data.talker_condition_positions,
++                    data.talker_conditions,
++                )
++            )
++        is_turn_ending = data.is_interrupted or public_eos
++        if not data.is_interrupted and public_eos:
+             state.drain_units_left = MAX_DRAIN_UNITS
+             state.speech_detector.reset()
+         else:
+@@ -400,6 +433,7 @@
+                     perception_embedding_spans=data.perception_embedding_spans,
+                     is_turn_ended_at_start=data.is_turn_ended_at_start,
+                     generated_history_at_start=data.generated_history_at_start,
++                    private_turn_at_start=private_turn_at_start,
+                 )
+             )
+             if data.generated_unit_ids:
+@@ -417,10 +451,8 @@
+         else:
+             pass
+         data.stage_payload.data = dict(
+-            talker_conditions=data.talker_conditions,
+-            text=self.tokenizer.decode(
+-                data.generated_unit_ids, skip_special_tokens=True
+-            ),
++            talker_conditions=talker_conditions,
++            text=self.tokenizer.decode(public_ids, skip_special_tokens=True),
+             is_listen=bool(
+                 output_token_ids and output_token_ids[0] == self.special.listen
+             ),
+diff --git a/sglang_omni/models/minicpm_o/thinker_state.py b/sglang_omni/models/minicpm_o/thinker_state.py
+--- a/sglang_omni/models/minicpm_o/thinker_state.py
++++ b/sglang_omni/models/minicpm_o/thinker_state.py
+@@ -10,6 +10,7 @@
+ 
+ from sglang_omni.audio.vad import StatelessVAD
+ from sglang_omni.models.minicpm_o.native_config import MiniCPMODuplexSampling
++from sglang_omni.models.minicpm_o.private_output import PrivateOutputState
+ from sglang_omni.scheduling.sglang_backend.history_cut import HistoryCut
+ from sglang_omni.scheduling.sglang_backend.request_data import (
+     EmbeddingSpan,
+@@ -28,6 +29,7 @@
+     perception_embedding_spans: list[EmbeddingSpan]
+     is_turn_ended_at_start: bool
+     generated_history_at_start: list[int]
++    private_turn_at_start: bool = False
+ 
+ 
+ @dataclass(kw_only=True)
+@@ -36,6 +38,7 @@
+     is_turn_ended: bool = True
+     is_prefix_pending: bool = True
+     is_interrupt_pending: bool = False
++    private_output: PrivateOutputState | None = None
+     # Note (ruoyu): After a client stop the model, hearing only silence, resumes the stopped answer, so every unit listens until one carries the user's voice.
+     is_listen_held: bool = False
+     # note (luojiaxuan): One detector per session, since silero carries its recurrent state from one frame to the next.
+@@ -109,6 +112,7 @@
+         default_factory=list
+     )
+     generated_unit_ids: list[int] = field(default_factory=list)
++    talker_condition_positions: list[int] = field(default_factory=list)
+     pending_unit_token: int | None = None
+     is_listen_forced: bool = False
+     is_interrupted: bool = False
+diff --git a/tests/unit_test/minicpm_o/test_duopra_private_output.py b/tests/unit_test/minicpm_o/test_duopra_private_output.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit_test/minicpm_o/test_duopra_private_output.py
+@@ -0,0 +1,123 @@
++# SPDX-License-Identifier: Apache-2.0
++
++import unittest
++from types import SimpleNamespace
++from unittest.mock import patch
++
++from sglang_omni.models.minicpm_o.private_output import (
++    PrivateOutputState,
++    PrivateOutputTokens,
++)
++
++LISTEN, SPEAK, CHUNK_EOS, TURN_EOS = range(4)
++DELEGATE, END_DELEGATE, BACKEND, END_BACKEND = range(4, 8)
++FIRST, SECOND = range(8, 10)
++TOKENS = PrivateOutputTokens(
++    {DELEGATE: END_DELEGATE, BACKEND: END_BACKEND},
++    frozenset({END_DELEGATE, END_BACKEND}),
++    frozenset({LISTEN, SPEAK, CHUNK_EOS, TURN_EOS}),
++    frozenset({LISTEN, CHUNK_EOS}),
++    TURN_EOS,
++)
++
++
++def sample_unit(output):
++    generated = [
++        (i, token)
++        for i, token in enumerate(output[1:], 1)
++        if token not in TOKENS.terminators
++    ]
++    conditioned = [(i, token) for i, token in generated if i < len(output) - 1]
++    return (
++        [token for _, token in generated],
++        [i for i, _ in conditioned],
++        [(token, f"hidden_{i}", token == TURN_EOS) for i, token in conditioned],
++    )
++
++
++class TestPrivateOutput(unittest.TestCase):
++    def setUp(self):
++        self.state = PrivateOutputState()
++
++    def filter(self, *output):
++        return self.state.filter_unit(TOKENS, output, *sample_unit(output))
++
++    def test_public_units_remain_unchanged_including_ordinary_eos(self):
++        output = [SPEAK, FIRST, TURN_EOS, CHUNK_EOS]
++        ids, _, rows = sample_unit(output)
++        self.assertEqual(self.filter(*output), (ids, rows, True))
++        self.assertEqual(self.filter(LISTEN), ([], [], False))
++
++    def test_same_id_has_distinct_public_and_private_hidden_rows(self):
++        self.assertEqual(
++            self.filter(SPEAK, FIRST, DELEGATE, FIRST, END_DELEGATE, SECOND, CHUNK_EOS),
++            (
++                [FIRST, SECOND],
++                [(FIRST, "hidden_1", False), (SECOND, "hidden_5", False)],
++                False,
++            ),
++        )
++
++    def test_first_step_open_and_later_unit_close(self):
++        self.assertEqual(self.filter(DELEGATE, FIRST, CHUNK_EOS), ([], [], False))
++        self.assertEqual(self.filter(SPEAK, FIRST, CHUNK_EOS), ([], [], False))
++        self.assertEqual(
++            self.filter(END_DELEGATE, SECOND, CHUNK_EOS),
++            ([SECOND], [(SECOND, "hidden_1", False)], False),
++        )
++
++    def test_private_only_eos_does_not_start_a_reply(self):
++        self.assertEqual(
++            self.filter(SPEAK, BACKEND, FIRST, END_BACKEND, TURN_EOS, CHUNK_EOS),
++            ([], [], False),
++        )
++        self.assertEqual(self.filter(SPEAK, SECOND, CHUNK_EOS)[0], [SECOND])
++
++    def test_prior_public_reply_can_drain_without_private_eos_hidden_row(self):
++        self.filter(SPEAK, FIRST, CHUNK_EOS)
++        self.assertEqual(
++            self.filter(DELEGATE, FIRST, TURN_EOS, CHUNK_EOS),
++            ([], [], True),
++        )
++
++    def test_nested_or_mismatched_delimiters_are_quarantined_until_eos(self):
++        self.assertEqual(
++            self.filter(DELEGATE, BACKEND, END_BACKEND, END_DELEGATE, FIRST, CHUNK_EOS),
++            ([], [], False),
++        )
++        self.assertEqual(
++            self.filter(SPEAK, FIRST, TURN_EOS, CHUNK_EOS), ([], [], False)
++        )
++        self.assertEqual(
++            self.filter(SPEAK, END_BACKEND, FIRST, TURN_EOS, SECOND, CHUNK_EOS),
++            ([SECOND], [(SECOND, "hidden_4", False)], False),
++        )
++
++    def test_uncertain_rewind_stays_quarantined_past_stale_close(self):
++        self.state.quarantine()
++        self.assertEqual(self.filter(END_DELEGATE, FIRST, CHUNK_EOS), ([], [], False))
++        self.assertEqual(self.filter(SPEAK, TURN_EOS, SECOND, CHUNK_EOS)[0], [SECOND])
++
++    def test_ambiguous_positions_fail_closed_even_if_ids_repeat(self):
++        output = [SPEAK, FIRST, DELEGATE, FIRST, END_DELEGATE, CHUNK_EOS]
++        ids, positions, rows = sample_unit(output)
++        positions[0] = 3
++        with self.assertRaisesRegex(RuntimeError, "could not be aligned"):
++            self.state.filter_unit(TOKENS, output, ids, positions, rows)
++
++    def test_feature_flag_and_unknown_marker_mapping(self):
++        tokenizer = SimpleNamespace(
++            convert_tokens_to_ids=lambda _: 1,
++            unk_token_id=1,
++            all_special_ids=[],
++        )
++        special = SimpleNamespace(
++            chunk_terminators=TOKENS.terminators, turn_eos=TURN_EOS
++        )
++        with patch.dict("os.environ", {"DUOPRA_SGLANG_PARITY": "0"}):
++            self.assertIsNone(
++                PrivateOutputTokens.from_tokenizer(tokenizer, special, 10)
++            )
++        with patch.dict("os.environ", {"DUOPRA_SGLANG_PARITY": "1"}):
++            with self.assertRaisesRegex(ValueError, "not distinct checkpoint tokens"):
++                PrivateOutputTokens.from_tokenizer(tokenizer, special, 10)

@@ -1,0 +1,28 @@
+{
+  "name": "currency.get_exchange_rate",
+  "description": "Convert an amount from its source currency to the requested target currency and return the converted amount.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "amount": {"type": "number"},
+      "from_currency": {"type": "string", "enum": ["EUR"]},
+      "to_currency": {"type": "string", "enum": ["USD"]}
+    },
+    "required": ["amount", "from_currency", "to_currency"],
+    "additionalProperties": false
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "status": {"type": "string"},
+      "converted_amount": {"type": "number"},
+      "rate": {"type": "number"}
+    },
+    "required": ["status", "converted_amount", "rate"],
+    "additionalProperties": false
+  },
+  "example": {
+    "arguments": {"amount": 150, "from_currency": "EUR", "to_currency": "USD"},
+    "result": {"status": "success", "converted_amount": 165, "rate": 1.1}
+  }
+}

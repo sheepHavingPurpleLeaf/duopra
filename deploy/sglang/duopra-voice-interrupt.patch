@@ -1,0 +1,383 @@
+diff --git a/sglang_omni/models/minicpm_o/duopra_voice_interrupt.py b/sglang_omni/models/minicpm_o/duopra_voice_interrupt.py
+new file mode 100644
+--- /dev/null
++++ b/sglang_omni/models/minicpm_o/duopra_voice_interrupt.py
+@@ -0,0 +1,60 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Match Duopra's voice onset gate to the model's public turn ending."""
++
++from dataclasses import dataclass
++
++import numpy as np
++
++# 20 ms frames and a 200 ms transition, at the 16 kHz duplex input rate.
++FRAME_SAMPLES = 320
++ONSET_SAMPLES = 3200
++MIN_RMS = 0.001
++
++
++@dataclass
++class DuopraVoiceInterrupt:
++    silent_samples: int = 0
++    voiced_samples: int = 0
++    onset_armed: bool = False
++    unit_has_speech: bool = False
++    public_reply_active: bool = False
++    candidate: bool = False
++
++    def observe_pcm(self, pcm: bytes) -> None:
++        waveform = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
++        self.unit_has_speech = False
++        for start in range(0, len(waveform), FRAME_SAMPLES):
++            frame = waveform[start : start + FRAME_SAMPLES]
++            if np.sqrt(np.mean(frame**2)) > MIN_RMS:
++                self.unit_has_speech = True
++                self.silent_samples = 0
++                self.voiced_samples += len(frame)
++                if self.onset_armed and self.voiced_samples >= ONSET_SAMPLES:
++                    self.candidate = self.candidate or self.public_reply_active
++                    self.onset_armed = False
++            else:
++                self.voiced_samples = 0
++                self.silent_samples += len(frame)
++                if self.silent_samples >= ONSET_SAMPLES:
++                    self.onset_armed = True
++
++    def observe_reply(
++        self,
++        *,
++        has_public_text: bool,
++        ends_public_turn: bool,
++        sampled_public_eos: bool,
++    ) -> bool:
++        if ends_public_turn:
++            cancelled = self.candidate and sampled_public_eos
++            self.finish_reply()
++            return cancelled
++        if has_public_text:
++            if not self.unit_has_speech:
++                self.candidate = False
++            self.public_reply_active = True
++        return False
++
++    def finish_reply(self) -> None:
++        self.public_reply_active = False
++        self.candidate = False
+diff --git a/sglang_omni/models/minicpm_o/native_stages.py b/sglang_omni/models/minicpm_o/native_stages.py
+--- a/sglang_omni/models/minicpm_o/native_stages.py
++++ b/sglang_omni/models/minicpm_o/native_stages.py
+@@ -321,9 +321,11 @@
+         chunk, context = append.chunk, append.context
+         state = self.states[context.session_identity]
+         talker_result = append.payload.data
++        voice_interrupted = talker_result.get("duopra_voice_interrupted", False)
+         pcm = b""
+         duration_ms = 0
+-        if waveform is not None:
++        # The end-of-turn synthesis resets the vocoder, but its stale tail is discarded.
++        if waveform is not None and not voice_interrupted:
+             samples = np.asarray(waveform, dtype=np.float32).reshape(-1)
+             pcm = np.clip(samples * 32768, -32768, 32767).astype("<i2").tobytes()
+             duration_ms = len(samples) * 1000 / OUTPUT_SAMPLE_RATE
+@@ -346,6 +348,7 @@
+                     ),
+                     model_end_of_turn=end_of_turn,
+                     is_speech_cut=is_speech_cut,
++                    **({"duopra_voice_interrupted": True} if voice_interrupted else {}),
+                 ),
+                 eos=eos,
+                 turn=state.turn,
+diff --git a/sglang_omni/models/minicpm_o/private_output.py b/sglang_omni/models/minicpm_o/private_output.py
+--- a/sglang_omni/models/minicpm_o/private_output.py
++++ b/sglang_omni/models/minicpm_o/private_output.py
+@@ -59,6 +59,7 @@
+     quarantined: bool = False
+     private_turn: bool = False
+     public_turn: bool = False
++    sampled_public_eos: bool = False
+ 
+     def quarantine(self) -> None:
+         """Ambiguous history stays private until the model emits a turn EOS."""
+@@ -102,6 +103,7 @@
+         private_unit = self.private_turn
+         public_words = False
+         public_eos = False
++        self.sampled_public_eos = False
+         for i, token_id in enumerate(output_ids):
+             if token_id == tokens.turn_eos:
+                 if (
+@@ -110,7 +112,7 @@
+                     and (self.public_turn or not self.private_turn)
+                 ):
+                     public_positions.add(i)
+-                    public_eos = True
++                    public_eos = self.sampled_public_eos = True
+                 elif self.public_turn:
+                     # Finish existing public speech without using private EOS conditioning.
+                     public_eos = True
+@@ -137,6 +139,7 @@
+ 
+         if private_unit and not public_words:
+             public_positions.clear()
++            self.sampled_public_eos = False
+         return (
+             [output_ids[i] for i in generated_positions if i in public_positions],
+             [
+diff --git a/sglang_omni/models/minicpm_o/session_adapters.py b/sglang_omni/models/minicpm_o/session_adapters.py
+--- a/sglang_omni/models/minicpm_o/session_adapters.py
++++ b/sglang_omni/models/minicpm_o/session_adapters.py
+@@ -21,6 +21,7 @@
+     PerceptionStepPlan,
+ )
+ from sglang_omni.models.minicpm_o.duopra_fixture_tools import DuopraFixtureTools
++from sglang_omni.models.minicpm_o.duopra_voice_interrupt import DuopraVoiceInterrupt
+ from sglang_omni.models.minicpm_o.native_config import (
+     MAX_DRAIN_UNITS,
+     MiniCPMODuplexPipelineConfig,
+@@ -124,6 +125,7 @@
+             ),
+             speech_detector=StatelessVAD(),
+             private_output=PrivateOutputState() if self.private_tokens else None,
++            voice_interrupt=DuopraVoiceInterrupt() if self.private_tokens else None,
+         )
+         if self.fixture_directory:
+             state.fixture_tools = DuopraFixtureTools(
+@@ -147,6 +149,8 @@
+             state.speech_detector.reset()
+             state.drain_units_left = 0
+             state.is_latest_reply_ended = True
++            if state.voice_interrupt is not None:
++                state.voice_interrupt.finish_reply()
+             self.cut_reply(state, keep_through_unit_of(event))
+             if state.private_output is not None and state.private_output.private_turn:
+                 state.private_output.quarantine()
+@@ -159,7 +163,9 @@
+                 rewound = self.cut_reply(state, keep_through_unit_of(event))
+                 if rewound and state.fixture_tools is not None:
+                     assert state.private_output is not None
+-                    state.fixture_tools.cancel(quarantined=state.private_output.quarantined)
++                    state.fixture_tools.cancel(
++                        quarantined=state.private_output.quarantined
++                    )
+             else:
+                 # note (ruoyu): The truncate names a reply that ended, but the model may already have begun the next one, whose units the client will hear.
+                 pass
+@@ -258,20 +264,23 @@
+         plan: PerceptionStepPlan = payload.data
+         is_interrupted = state.is_interrupt_pending
+         state.is_interrupt_pending = False
+-        if state.is_listen_held or state.drain_units_left > 0:
++        listens_for_new_speech = state.is_listen_held or state.drain_units_left > 0
++        hears_user = False
++        if state.voice_interrupt is not None or listens_for_new_speech:
+             pcm = (
+                 chunk.payload["pcm"]
+                 if isinstance(chunk.payload, dict)
+                 else chunk.payload
+             )
+-            hears_user = any(
+-                state.speech_detector.step(frame, in_speech=False) is not None
+-                for frame in state.speech_detector.score(
+-                    pcm, round(chunk.t_start_ms * SAMPLE_RATE / 1000)
+-                )
+-            )
+-        else:
+-            hears_user = False
++            if state.voice_interrupt is not None:
++                state.voice_interrupt.observe_pcm(pcm)
++            if listens_for_new_speech:
++                hears_user = any(
++                    state.speech_detector.step(frame, in_speech=False) is not None
++                    for frame in state.speech_detector.score(
++                        pcm, round(chunk.t_start_ms * SAMPLE_RATE / 1000)
++                    )
++                )
+         state.is_listen_held = state.is_listen_held and not hears_user
+         state.drain_units_left = 0 if hears_user else max(state.drain_units_left - 1, 0)
+         prefix = (
+@@ -291,7 +300,8 @@
+         if state.fixture_tools is not None:
+             # Backend observations follow perception and remain in retained/refilled KV.
+             perception_token_ids = [
+-                *perception_token_ids, *state.fixture_tools.input_ids(chunk.seq)
++                *perception_token_ids,
++                *state.fixture_tools.input_ids(chunk.seq),
+             ]
+         token_ids = [*prefix, *perception_token_ids, *suffix]
+         perception_embedding_spans = [
+@@ -345,7 +355,9 @@
+             # note (0xtoward): The last <unit> is the unit's own; a system prompt ahead of it may spell one.
+             unit_token_index=max(
+                 index
+-                for index, token_id in enumerate(token_ids[: len(prefix) + len(plan["token_ids"])])
++                for index, token_id in enumerate(
++                    token_ids[: len(prefix) + len(plan["token_ids"])]
++                )
+                 if token_id == self.special.unit
+             ),
+             unit_embedding_spans=spans,
+@@ -443,10 +455,26 @@
+                 state.fixture_tools.observe(
+                     output_token_ids,
+                     data.unit_index,
+-                    quarantined=quarantined_at_start or state.private_output.quarantined,
+-                )
++                    quarantined=quarantined_at_start
++                    or state.private_output.quarantined,
++                )
++        public_text = self.tokenizer.decode(public_ids, skip_special_tokens=True)
++        voice_interrupted = False
++        if state.voice_interrupt is not None and not data.is_interrupted:
++            assert state.private_output is not None
++            voice_interrupted = state.voice_interrupt.observe_reply(
++                has_public_text=bool(public_text),
++                ends_public_turn=public_eos,
++                sampled_public_eos=state.private_output.sampled_public_eos,
++            )
+         is_turn_ending = data.is_interrupted or public_eos
+-        if not data.is_interrupted and public_eos:
++        if voice_interrupted:
++            # Let the original sampled EOS stand in Thinker KV. Skip producing
++            # more of its reply and take the existing Talker interruption path.
++            state.drain_units_left = 0
++            talker_conditions = []
++            public_text = ""
++        elif not data.is_interrupted and public_eos:
+             state.drain_units_left = MAX_DRAIN_UNITS
+             state.speech_detector.reset()
+         else:
+@@ -487,14 +515,16 @@
+             pass
+         data.stage_payload.data = dict(
+             talker_conditions=talker_conditions,
+-            text=self.tokenizer.decode(public_ids, skip_special_tokens=True),
++            text=public_text,
+             is_listen=bool(
+                 output_token_ids and output_token_ids[0] == self.special.listen
+             ),
+             end_of_turn=is_turn_ending,
+-            is_interrupted=data.is_interrupted,
++            is_interrupted=data.is_interrupted or voice_interrupted,
+             hears_user=data.hears_user,
+         )
++        if voice_interrupted:
++            data.stage_payload.data["duopra_voice_interrupted"] = True
+         return data.stage_payload
+ 
+ 
+@@ -582,8 +612,10 @@
+                 reply.keep_through_unit = keep_through_unit
+                 return KeptReply(turn=reply.turn, keep_through_unit=keep_through_unit)
+ 
+-    def finish(self, is_speech_cut: bool) -> list[OutputEvent]:
+-        """End the open response: cancelled when the client stopped it, incomplete when the talker's budget cut its speech."""
++    def finish(
++        self, is_speech_cut: bool, *, voice_interrupted: bool = False
++    ) -> list[OutputEvent]:
++        """Finish a reply after a stop, a speech-budget cut, or normal completion."""
+         reply = self.reply
+         if reply is None or not reply.is_open:
+             return []
+@@ -591,6 +623,9 @@
+             if reply.is_cancelled:
+                 status: ResponseStatus = "cancelled"
+                 reason = "interrupted"
++            elif voice_interrupted:
++                status = "cancelled"
++                reason = "model_eos_after_user_speech"
+             elif is_speech_cut:
+                 status = "incomplete"
+                 reason = "max_output_tokens"
+@@ -620,6 +655,10 @@
+     def __call__(self, output: OutputChunk) -> list[OutputEvent]:
+         value = output.payload
+         reply = self.reply
++        if value.get("duopra_voice_interrupted"):
++            if reply is None or not reply.is_open or reply.turn != output.turn:
++                return []
++            return self.finish(False, voice_interrupted=True)
+         events: list[OutputEvent] = []
+         if (
+             reply is not None
+diff --git a/sglang_omni/models/minicpm_o/thinker_state.py b/sglang_omni/models/minicpm_o/thinker_state.py
+--- a/sglang_omni/models/minicpm_o/thinker_state.py
++++ b/sglang_omni/models/minicpm_o/thinker_state.py
+@@ -10,6 +10,7 @@
+ 
+ from sglang_omni.audio.vad import StatelessVAD
+ from sglang_omni.models.minicpm_o.duopra_fixture_tools import DuopraFixtureTools
++from sglang_omni.models.minicpm_o.duopra_voice_interrupt import DuopraVoiceInterrupt
+ from sglang_omni.models.minicpm_o.native_config import MiniCPMODuplexSampling
+ from sglang_omni.models.minicpm_o.private_output import PrivateOutputState
+ from sglang_omni.scheduling.sglang_backend.history_cut import HistoryCut
+@@ -41,6 +42,7 @@
+     is_interrupt_pending: bool = False
+     private_output: PrivateOutputState | None = None
+     fixture_tools: DuopraFixtureTools | None = None
++    voice_interrupt: DuopraVoiceInterrupt | None = None
+     # Note (ruoyu): After a client stop the model, hearing only silence, resumes the stopped answer, so every unit listens until one carries the user's voice.
+     is_listen_held: bool = False
+     # note (luojiaxuan): One detector per session, since silero carries its recurrent state from one frame to the next.
+diff --git a/tests/unit_test/minicpm_o/test_duopra_voice_interrupt.py b/tests/unit_test/minicpm_o/test_duopra_voice_interrupt.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit_test/minicpm_o/test_duopra_voice_interrupt.py
+@@ -0,0 +1,58 @@
++# SPDX-License-Identifier: Apache-2.0
++
++import unittest
++
++import numpy as np
++
++from sglang_omni.models.minicpm_o.duopra_voice_interrupt import DuopraVoiceInterrupt
++
++
++def pcm(run):
++    return b"".join(
++        np.full(samples, amplitude, dtype="<i2").tobytes() for samples, amplitude in run
++    )
++
++
++class TestDuopraVoiceInterrupt(unittest.TestCase):
++    def setUp(self):
++        self.state = DuopraVoiceInterrupt()
++
++    def sample(self, run, *, words=False, eos=False, public=True):
++        self.state.observe_pcm(pcm(run))
++        return self.state.observe_reply(
++            has_public_text=words,
++            ends_public_turn=eos,
++            sampled_public_eos=eos and public,
++        )
++
++    def test_new_quiet_speech_cancels_only_on_a_model_public_end(self):
++        self.sample([(16000, 0)], words=True)
++        self.assertFalse(self.sample([(16000, 80)], words=True))
++        self.assertTrue(self.sample([(16000, 0)], eos=True))
++        self.assertFalse(self.sample([(16000, 0)], words=True, eos=True))
++
++    def test_more_public_words_in_a_quiet_unit_clear_a_possible_stop(self):
++        self.sample([(16000, 0)], words=True)
++        self.sample([(16000, 1000)], words=True)
++        self.sample([(16000, 0)], words=True)
++        self.assertFalse(self.sample([(16000, 0)], eos=True))
++
++    def test_no_public_reply_or_a_short_noise_does_not_cancel(self):
++        self.assertFalse(self.sample([(6400, 0), (9600, 1000)], eos=True))
++        self.sample([(16000, 0)], words=True)
++        self.assertFalse(self.sample([(640, 1000), (15360, 0)], eos=True))
++
++    def test_gate_counts_speech_across_units_and_private_eos_cannot_cancel(self):
++        self.sample([(16000, 0)], words=True)
++        self.sample([(14400, 0), (1600, 1000)], words=True)
++        self.assertFalse(self.state.candidate)
++        self.assertFalse(
++            self.sample([(1600, 1000), (14400, 0)], eos=True, public=False)
++        )
++        self.assertFalse(self.state.candidate)
++
++    def test_manual_stop_clears_the_candidate_for_the_next_reply(self):
++        self.sample([(16000, 0)], words=True)
++        self.sample([(16000, 1000)])
++        self.state.finish_reply()
++        self.assertFalse(self.sample([(16000, 0)], words=True, eos=True))

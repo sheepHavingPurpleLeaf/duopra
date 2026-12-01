@@ -1,0 +1,108 @@
+diff --git a/benchmarks/duplex/oracle.py b/benchmarks/duplex/oracle.py
+--- a/benchmarks/duplex/oracle.py
++++ b/benchmarks/duplex/oracle.py
+@@ -69,7 +69,10 @@
+ }
+ # note (luojiaxuan): A native reply whose turn ended before its talker spoke all of its text ends incomplete, where it would end completed/stop; no client command causes it.
+ NATIVE_CUT_TERMINAL = ("incomplete", "max_output_tokens")
+-NATIVE_ENDED_TERMINALS = {("completed", "stop"), NATIVE_CUT_TERMINAL}
++NATIVE_VOICE_INTERRUPTED_TERMINAL = ("cancelled", "model_eos_after_user_speech")
++NATIVE_ENDED_TERMINALS = {
++    ("completed", "stop"), NATIVE_CUT_TERMINAL, NATIVE_VOICE_INTERRUPTED_TERMINAL
++}
+ 
+ # note (luojiaxuan): A turn-based server takes turns by server VAD and flushes the
+ # partial last unit; whether it truncates a cancelled reply, accepts client
+@@ -170,7 +173,19 @@
+         pass
+     turn_based = profile_contract.protocol == "turn_based"
+     unit_duration_ms = profile_contract.native_unit_ms
+-    input_bytes_per_unit = INPUT_SAMPLE_RATE * unit_duration_ms // 1000 * 2
++    first_unit_ms = unit_duration_ms
++
++    def count_native_units(input_ms: float) -> int:
++        if input_ms <= 0:
++            return 0
++        return 1 + math.ceil(max(0, input_ms - first_unit_ms) / unit_duration_ms)
++
++    def padded_input_ms(input_ms: float) -> int:
++        unit_count = count_native_units(input_ms)
++        if not unit_count:
++            return 0
++        return first_unit_ms + (unit_count - 1) * unit_duration_ms
++
+     required_capabilities = {
+         **(TURN_BASED_CAPABILITIES if turn_based else REQUIRED_CAPABILITIES),
+         "native_unit_ms": unit_duration_ms,
+@@ -374,6 +389,12 @@
+                             == required_value,
+                             f"unsupported capability: {capability_name}",
+                         )
++                    granted_first_ms = granted_capabilities.get("first_unit_ms")
++                    if not turn_based and granted_first_ms is not None:
++                        valid_first_ms = type(granted_first_ms) is int and granted_first_ms > 0
++                        check(valid_first_ms, "invalid first native unit duration")
++                        if valid_first_ms:
++                            first_unit_ms = granted_first_ms
+                     if turn_based:
+                         for capability_name in TURN_BASED_DEPLOYMENT_GRANTS:
+                             check(
+@@ -444,8 +465,7 @@
+                 # note (luojiaxuan): pad fills the last unit with silence; flush
+                 # processes it short.
+                 expected_padding = (
+-                    math.ceil(expected_ms / unit_duration_ms) * unit_duration_ms
+-                    - expected_ms
++                    padded_input_ms(expected_ms) - expected_ms
+                     if required_capabilities["tail_policy"] == "pad"
+                     else 0
+                 )
+@@ -469,7 +489,10 @@
+                         "native unit receipts are not increasing",
+                     )
+                     check(
+-                        media.t_start_ms == unit_index * unit_duration_ms,
++                        media.t_start_ms == (
++                            first_unit_ms + (unit_index - 1) * unit_duration_ms
++                            if unit_index else 0
++                        ),
+                         "native unit media time is not unit-aligned",
+                     )
+                     units.append((unit_index, media.duration_ms))
+@@ -550,7 +573,7 @@
+                         else:
+                             check(
+                                 reason in TERMINAL_REASONS
+-                                or (status, reason) == NATIVE_CUT_TERMINAL,
++                                or (status, reason) in NATIVE_ENDED_TERMINALS,
+                                 f"unsupported response terminal reason: {reason}",
+                             )
+                         if not turn_based and reason in TERMINAL_REASONS:
+@@ -694,7 +717,7 @@
+         )
+     check(bool(input_times), "missing audio input")
+     input_ms = input_byte_count / INPUT_BYTES_PER_MS
+-    expected_units = math.ceil(input_byte_count / input_bytes_per_unit)
++    expected_units = count_native_units(input_ms)
+     # note (wenyao): Only unit-aligned input produces an extra empty EOS unit.
+     nonempty_unit_durations = [duration for _, duration in units if duration]
+     check(
+@@ -711,7 +734,7 @@
+         or (
+             len(units) == len(nonempty_unit_durations) + 1
+             and not units[-1][1]
+-            and not input_byte_count % input_bytes_per_unit
++            and input_ms == padded_input_ms(input_ms)
+         ),
+         "an empty EOS unit requires exactly unit-aligned input",
+     )
+@@ -753,8 +776,7 @@
+                 (response_state.terminal, response_state.reason)
+                 in NATIVE_ENDED_TERMINALS,
+                 f"response {response_id} ended {response_state.terminal}/"
+-                f"{response_state.reason}, expected completed/stop or "
+-                "incomplete/max_output_tokens",
++                f"{response_state.reason}, expected a native reply terminal",
+             )
+     coverage = {
+         "input_output_overlap": bool(audio_times)
