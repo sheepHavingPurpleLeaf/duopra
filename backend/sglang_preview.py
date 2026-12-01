@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import base64
+from collections import deque
 from contextlib import closing, suppress
 from http.client import HTTPConnection, HTTPException as HTTPProtocolError
 import json
@@ -21,6 +22,11 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'web'))
 from security import PublicAccess
 from upload_audio import MAX_BYTES, decode_audio
+
+if __package__:
+    from .sglang_preview_trace import PreviewTrace
+else:
+    from sglang_preview_trace import PreviewTrace
 
 DEFAULT_UPSTREAM = 'http://127.0.0.1:23481'
 DEFAULT_PORT = 23482
@@ -57,8 +63,9 @@ class PreviewAccess(PublicAccess):
 
 
 class PreviewSession:
-    def __init__(self, browser):
+    def __init__(self, browser, trace=None):
         self.browser = browser
+        self.trace = trace
         self.upload_mode = browser.query_params.get('source') == 'audio_file'
         self.id = secrets.token_hex(12)
         self.token = secrets.token_urlsafe(24)
@@ -66,9 +73,11 @@ class PreviewSession:
         self.next_sequence = 0
         self.sent_samples = 0
         self.output_chunks = 0
+        self.trace_chunks = deque(maxlen=128)
         self.first_samples = 0
         self.following_samples = 0
         self.closed = False
+        self.close_reason = 'upstream_disconnected'
         self.upload_busy = False
         self.upload_task = None
         self.browser_send = asyncio.Lock()
@@ -109,6 +118,7 @@ class PreviewSession:
             'model': 'Duopra · SGLang', 'native_first_samples': self.first_samples,
             'native_subsequent_samples': self.following_samples,
             'manual_interrupt_supported': False, 'tool_state': {'hot_tools': []},
+            'playback_diagnostics': self.trace is not None,
         })
         return True
 
@@ -126,12 +136,15 @@ class PreviewSession:
         while True:
             message = await self.browser.receive_json()
             if message['type'] == 'stop_session':
+                self.close_reason = 'browser_stop'
                 if self.upload_task is not None:
                     self.upload_task.cancel()
                     await asyncio.gather(self.upload_task, return_exceptions=True)
                 await self.send_upstream({'type': 'session.close', 'event_id': 'close'})
                 return
             if message['type'] in RECEIPTS:
+                if self.trace is not None:
+                    self.trace_receipt(message)
                 continue
             if message['type'] != 'audio':
                 await self.send_browser({'type': 'command_error', 'error': 'Unsupported voice session command'})
@@ -148,24 +161,56 @@ class PreviewSession:
                 raise ValueError('Expected whole PCM16 samples')
             await self.append_pcm(pcm)
 
+    def trace_receipt(self, message):
+        kind = message['type']
+        if kind == 'client_timing' and message.get('event') == 'playback_received':
+            kind = 'playback_received'
+        if kind not in ('playback_received', 'playback_ack'):
+            return
+        utterance_id, sequence = message.get('utterance_id'), message.get('chunks')
+        if type(sequence) is not int or (sequence, utterance_id) not in self.trace_chunks:
+            return
+        elapsed = message.get('client_received_to_playback_end_ms')
+        timing = {}
+        if kind == 'playback_ack' and type(elapsed) in (int, float) and 0 <= elapsed <= 3_600_000:
+            timing['client_received_to_playback_end_ms'] = elapsed
+        self.trace.event(kind, utterance_id=utterance_id, chunk_seq=sequence, **timing)
+
     async def read_upstream(self):
         async for raw in self.upstream:
             event = json.loads(raw)
             kind = event['type']
             if kind == 'response.output_audio.delta':
                 self.output_chunks += 1
+                utterance_id, encoded = event['response_id'], event['delta']
+                if self.trace is not None:
+                    self.trace_chunks.append((self.output_chunks, utterance_id))
+                    offsets = self.trace.audio(encoded)
+                    samples = (len(encoded) // 4 * 3 - encoded[-2:].count('=')) // 2
+                    chunk = {
+                        'utterance_id': utterance_id, 'chunk_seq': self.output_chunks, 'samples': samples,
+                        'sample_offset': offsets[0] if offsets else None,
+                        'recorded_samples': offsets[1] - offsets[0] if offsets else 0,
+                    }
+                    self.trace.event('audio_upstream', **chunk)
                 await self.send_browser({
-                    'type': 'playback', 'utterance_id': event['response_id'], 'chunk_seq': self.output_chunks,
-                    'format': 'pcm_s16le', 'sample_rate': OUTPUT_RATE, 'channels': 1, 'data': event['delta'],
+                    'type': 'playback', 'utterance_id': utterance_id, 'chunk_seq': self.output_chunks,
+                    'format': 'pcm_s16le', 'sample_rate': OUTPUT_RATE, 'channels': 1, 'data': encoded,
                 })
+                if self.trace is not None:
+                    self.trace.event('audio_sent', **chunk)
             elif kind in ('response.output_text.delta', 'response.output_audio_transcript.delta'):
                 await self.send_browser({'type': 'text', 'utterance_id': event['response_id'], 'text': event['delta']})
             elif kind == 'response.done':
                 response = event['response']
+                reason = (response.get('status_details') or {}).get('reason')
+                if self.trace is not None:
+                    self.trace.event('response_done', utterance_id=response['id'],
+                                     status=response['status'], reason=reason)
                 if response['status'] == 'cancelled':
                     await self.send_browser({
                         'type': 'playback_cancel', 'utterance_ids': [response['id']],
-                        'reason': (response.get('status_details') or {}).get('reason', 'model_interrupt'),
+                        'reason': reason or 'model_interrupt',
                     })
                 elif response['status'] in ('completed', 'incomplete'):
                     await self.send_browser({'type': 'playback_end', 'utterance_id': response['id']})
@@ -184,6 +229,7 @@ class PreviewSession:
                     'error': 'SGLang could not process the realtime request.',
                 })
                 if fatal:
+                    self.close_reason = 'upstream_fatal_error'
                     return
 
     async def replay_file(self, pcm):
@@ -208,7 +254,7 @@ class PreviewSession:
             self.upload_busy = False
 
 
-def create_preview(port=DEFAULT_PORT, upstream=DEFAULT_UPSTREAM, *, tailnet_user=None, origin=None):
+def create_preview(port=DEFAULT_PORT, upstream=DEFAULT_UPSTREAM, *, tailnet_user=None, origin=None, trace_dir=None):
     location = urlsplit(upstream)
     if (location.scheme != 'http' or location.hostname not in ('127.0.0.1', 'localhost', '::1')
             or location.path not in ('', '/') or location.username or location.password or location.query
@@ -271,13 +317,17 @@ def create_preview(port=DEFAULT_PORT, upstream=DEFAULT_UPSTREAM, *, tailnet_user
             await browser.send_json({'type': 'fatal_error', 'code': 'busy'})
             await browser.close(code=1008)
             return
-        session = active = PreviewSession(browser)
+        trace = PreviewTrace.create(trace_dir)
+        session = active = PreviewSession(browser, trace)
+        if trace is not None:
+            trace.event('session_opened')
         tasks = []
         try:
             async with websockets.connect(upstream_socket, proxy=None, open_timeout=10,
                                           max_size=4 * 1024 * 1024) as socket:
                 session.upstream = socket
                 if not await session.negotiate():
+                    session.close_reason = 'upstream_rejected'
                     await session.send_browser({'type': 'fatal_error', 'code': 'busy'})
                     return
                 tasks = [asyncio.create_task(session.read_browser()), asyncio.create_task(session.read_upstream())]
@@ -285,9 +335,15 @@ def create_preview(port=DEFAULT_PORT, upstream=DEFAULT_UPSTREAM, *, tailnet_user
                 for task in done:
                     task.result()
         except WebSocketDisconnect:
-            pass
+            session.close_reason = 'browser_disconnected'
+        except asyncio.CancelledError:
+            session.close_reason = 'bridge_shutdown'
+            raise
         except (OSError, ValueError, KeyError, TimeoutError, websockets.WebSocketException, RuntimeError) as error:
+            session.close_reason = 'bridge_error'
             LOGGER.info('SGLang preview session ended with %s', type(error).__name__)
+            if trace is not None:
+                trace.event('bridge_error', error_type=type(error).__name__)
             with suppress(WebSocketDisconnect, RuntimeError):
                 await session.send_browser({'type': 'fatal_error', 'code': 'backend_error',
                                             'error': 'The SGLang voice session ended unexpectedly.'})
@@ -298,6 +354,9 @@ def create_preview(port=DEFAULT_PORT, upstream=DEFAULT_UPSTREAM, *, tailnet_user
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if trace is not None:
+                trace.event('session_closed', reason=session.close_reason)
+                trace.close()
             active = None
             with suppress(WebSocketDisconnect, RuntimeError):
                 await browser.close()
@@ -341,10 +400,12 @@ def main():
     parser.add_argument('--upstream', default=DEFAULT_UPSTREAM)
     parser.add_argument('--tailnet-user', default=os.getenv('DUOPRA_TAILNET_USER'))
     parser.add_argument('--origin', default=os.getenv('DUOPRA_PUBLIC_ORIGIN'))
+    parser.add_argument('--trace-dir', type=Path, help='Privately save assistant audio and playback events here')
     args = parser.parse_args()
     import uvicorn
 
-    app = create_preview(args.port, args.upstream, tailnet_user=args.tailnet_user, origin=args.origin)
+    app = create_preview(args.port, args.upstream, tailnet_user=args.tailnet_user, origin=args.origin,
+                         trace_dir=args.trace_dir)
     uvicorn.run(app, host='127.0.0.1', port=args.port, access_log=False, proxy_headers=False, ws_max_size=200000)
 
 

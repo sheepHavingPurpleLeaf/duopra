@@ -415,6 +415,7 @@ async function connect(epoch) {
     state.socket = socket;
     let settled = false;
     let serverRejected = false;
+    let playbackDiagnostics = false;
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
@@ -434,6 +435,7 @@ async function connect(epoch) {
       organizer?.syncAuthorization();
       if(message.type==="tool_event"&&message.event?.type==="completed"&&/^(calendar|task)\./.test(message.event.tool||""))void organizer?.refresh();
       if (message.type === "ready") {
+        playbackDiagnostics = message.playback_diagnostics === true;
         capture.firstUnitSamples = Number(message.native_first_samples) || 16560;
         agency.setSession(message);
         toolCalls.setSession(message);
@@ -470,6 +472,10 @@ async function connect(epoch) {
       if (toolCalls.handle(message) || agency.handle(message)) return;
       if (message.type === "playback") {
         agency.playbackReceived(message);
+        if (playbackDiagnostics) send({
+          type: "client_timing", event: "playback_received",
+          utterance_id: message.utterance_id, chunks: message.chunk_seq,
+        });
         player.enqueue(message);
       } else if (message.type === "playback_cancel") {
         player.cancel(message.utterance_ids);
